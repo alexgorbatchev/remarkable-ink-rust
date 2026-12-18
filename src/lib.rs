@@ -9,6 +9,8 @@ pub mod fill;
 pub mod geometry;
 mod glyphs;
 pub mod palette;
+#[cfg(feature = "raster")]
+pub mod raster;
 pub mod scene;
 pub mod swatch;
 
@@ -43,6 +45,11 @@ pub use geometry::{
 pub use palette::{
     DevicePalette, EncodedColor, InkColor, NamedColor, RGBA_EXTENSION_TAG, Rgba,
     decode_rgba_extension, encode_rgba_extension,
+};
+#[cfg(feature = "raster")]
+pub use raster::{
+    FitMode, LAYER_LINEWORK, LAYER_SHADING, LAYER_WASHES, MappedBounds, PageMargins, TraceOptions,
+    TracePreset, TraceResult, trace_dynamic_image, trace_image_bytes, trace_image_file,
 };
 pub use scene::{
     BrushRef, CompiledScene, CoordinateSpace, FillSpec, InkScene, SceneElement, SceneLayer,
