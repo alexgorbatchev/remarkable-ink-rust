@@ -1,6 +1,31 @@
 //! High-level reMarkable native ink synthesis built on [`rmscene`].
 #![doc = include_str!("../README.md")]
 
+pub mod brush;
+pub mod emitter;
+pub mod geometry;
+mod glyphs;
+pub mod palette;
+pub mod swatch;
+
+pub use brush::{
+    BrushConfig, BrushTool, DynamicsCurve, JitterConfig, SynthesizedStroke, TaperEnvelope,
+    ThicknessTier, quantize_direction, quantize_point, quantize_pressure, quantize_speed,
+    quantize_width,
+};
+pub use emitter::{DEFAULT_AUTHOR_UUID, END_MARKER, InkLayer, ROOT_GROUP_ID, SceneBuilder};
+pub use geometry::{
+    CubicBezier, QuadraticBezier, SampledPoint, SeededRng, Vec2, polyline_length,
+    resample_cubic_bezier, resample_polyline, resample_quadratic_bezier,
+};
+pub use palette::{
+    DevicePalette, EncodedColor, InkColor, NamedColor, RGBA_EXTENSION_TAG, Rgba,
+    decode_rgba_extension, encode_rgba_extension,
+};
+pub use swatch::{
+    CalibrationSwatch, generate_calibration_swatch, generate_calibration_swatch_bytes,
+};
+
 use serde::{Deserialize, Serialize};
 
 /// Errors produced during ink synthesis and scene compilation.
@@ -45,6 +70,11 @@ pub enum Orientation {
     Landscape,
 }
 
+impl Orientation {
+    /// All supported page orientations.
+    pub const ALL: &'static [Self] = &[Self::Portrait, Self::Landscape];
+}
+
 /// Hardware canvas geometry in reMarkable `.rm` native units.
 ///
 /// In v6 `.rm` coordinates, `x = 0` is the horizontal center of the page
@@ -58,18 +88,48 @@ pub struct CanvasDimensions {
 }
 
 impl CanvasDimensions {
-    /// Minimum X coordinate on the page.
+    /// Minimum X coordinate on the page (`-width / 2`).
     pub fn min_x(self) -> f32 {
         -self.width / 2.0
     }
 
-    /// Maximum X coordinate on the page.
+    /// Maximum X coordinate on the page (`width / 2`).
     pub fn max_x(self) -> f32 {
         self.width / 2.0
+    }
+
+    /// Converts top-left page coordinates `(0..=width, 0..=height)` into native `.rm` coordinates.
+    pub fn top_left_to_native(self, x: f32, y: f32) -> Vec2 {
+        Vec2::new(x - self.width / 2.0, y)
+    }
+
+    /// Converts native `.rm` coordinates into top-left page coordinates `(0..=width, 0..=height)`.
+    pub fn native_to_top_left(self, point: Vec2) -> Vec2 {
+        Vec2::new(point.x + self.width / 2.0, point.y)
+    }
+
+    /// Returns true if `point` lies within the page bounds `[-width/2, width/2] x [0, height]`.
+    pub fn contains(self, point: Vec2) -> bool {
+        point.is_finite()
+            && point.x >= self.min_x()
+            && point.x <= self.max_x()
+            && point.y >= 0.0
+            && point.y <= self.height
+    }
+
+    /// Clamps `point` to the page bounds `[-width/2, width/2] x [0, height]`.
+    pub fn clamp(self, point: Vec2) -> Vec2 {
+        Vec2::new(
+            point.x.clamp(self.min_x(), self.max_x()),
+            point.y.clamp(0.0, self.height),
+        )
     }
 }
 
 impl CanvasProfile {
+    /// All supported reMarkable hardware profiles.
+    pub const ALL: &'static [Self] = &[Self::Remarkable2, Self::PaperPro, Self::PaperProMove];
+
     /// Returns whether this tablet hardware supports color ink and shaders.
     pub const fn supports_color(self) -> bool {
         match self {
@@ -105,13 +165,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn profile_dimensions_and_bounds_match_orientation() {
+    fn profile_dimensions_bounds_and_coordinate_transforms() {
         let portrait = CanvasProfile::Remarkable2.dimensions(Orientation::Portrait);
         assert_eq!(portrait.width, 1404.0);
         assert_eq!(portrait.height, 1872.0);
         assert_eq!(portrait.min_x(), -702.0);
         assert_eq!(portrait.max_x(), 702.0);
         assert!(!CanvasProfile::Remarkable2.supports_color());
+
+        let native = portrait.top_left_to_native(0.0, 100.0);
+        assert_eq!(native, Vec2::new(-702.0, 100.0));
+        assert_eq!(portrait.native_to_top_left(native), Vec2::new(0.0, 100.0));
+        assert!(portrait.contains(native));
+        assert!(!portrait.contains(Vec2::new(900.0, 100.0)));
+        assert_eq!(
+            portrait.clamp(Vec2::new(900.0, -20.0)),
+            Vec2::new(702.0, 0.0)
+        );
 
         let landscape = CanvasProfile::PaperPro.dimensions(Orientation::Landscape);
         assert_eq!(landscape.width, 2160.0);
