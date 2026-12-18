@@ -1654,29 +1654,55 @@ fn calibrate_for_eink(rgb: [u8; 3]) -> [f32; 3] {
 }
 
 /// Gallery 3 reflective e-ink tone and chroma calibration for opaque `SourceOver` brushes:
-/// - Keeps shadows deep and bright highlights (like a glowing sun) unclipped and distinct.
-/// - Lifts compressed reflective midtones (`L in 0.14..0.74`) so misty mountains stay luminous.
-/// - Preserves cool teal/blue chroma without turning warm apricot skies into neon yellow.
+/// - Keeps shadows deep and lifts bright highlights (`L > 0.78`) toward luminous paper-cream so
+///   bright suns and cloud highlights pop cleanly against warm sunset skies under ambient light.
+/// - Lifts compressed reflective midtones (`L in 0.14..0.72`) so misty valleys stay airy.
+/// - Applies stronger cool-chroma preservation plus a subtle anti-lavender cyan-green shift on
+///   cool hues (`B > R` / `G > R`) to counteract Gallery 3's magenta-heavy drift on slate-teals.
 fn calibrate_opaque_for_eink(rgb: [u8; 3]) -> [f32; 3] {
     let r = f32::from(rgb[0]) / 255.0;
     let g = f32::from(rgb[1]) / 255.0;
     let b = f32::from(rgb[2]) / 255.0;
     let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
 
-    // Smooth midtone lift strictly below highlights (`0.14..0.74`) so bright suns & cloud peaks
-    // retain full contrast against warm sunset skies.
-    let lift_window = ((lum - 0.14) / 0.60).clamp(0.0, 1.0);
-    let midtone_boost = 0.065 * (lift_window * PI).sin();
-    let new_lum = (lum + midtone_boost).clamp(0.0, 1.0);
+    // Smooth midtone lift strictly below highlights (`0.14..0.72`), plus a highlight shoulder
+    // lift above `0.78` so glowing suns & bright mist separate cleanly from warm midtones.
+    let lift_window = ((lum - 0.14) / 0.58).clamp(0.0, 1.0);
+    let midtone_boost = 0.06 * (lift_window * PI).sin();
+    let hi = ((lum - 0.78) / 0.18).clamp(0.0, 1.0);
+    let highlight_pop = 0.085 * hi * hi;
+    let new_lum = (lum + midtone_boost + highlight_pop).clamp(0.0, 1.0);
 
-    // Stronger chroma preservation on cool blue/teal hues; gentle warmth preservation on amber/gold.
-    let coolness = ((b - r).max(0.0) + 0.5 * (g - r).max(0.0)).clamp(0.0, 1.0);
-    let sat = 1.08 + 0.26 * coolness;
+    // Identify cool hues (slate-teal, cyan, blue) gated away from pure black shadows so dark
+    // silhouettes stay neutral ink while cool mountains/skies counter Gallery 3's lavender drift.
+    let cool_delta = (b - r).max(0.0) + 0.8 * (g - r).max(0.0);
+    let shadow_gate = ((lum - 0.08) / 0.14).clamp(0.0, 1.0);
+    let cool_mask = (cool_delta / 0.22).clamp(0.0, 1.0) * shadow_gate;
 
-    let out_r = (new_lum + (r - lum) * sat).clamp(0.0, 1.0);
-    let out_g = (new_lum + (g - lum) * sat).clamp(0.0, 1.0);
-    let out_b = (new_lum + (b - lum) * sat).clamp(0.0, 1.0);
-    [out_r * 255.0, out_g * 255.0, out_b * 255.0]
+    // Preserve cool teal/cyan saturation strongly; keep warm sunset saturation rich without
+    // over-saturating pale luminous highlights (`hi`).
+    let sat = (1.14 + 0.44 * cool_mask) * (1.0 - 0.22 * hi);
+
+    // Pull magenta (red) slightly out and nudge green/cyan slightly up on cool hues to keep
+    // Gallery 3 CMYW dithering firmly in teal/blue-green rather than warm violet-grey.
+    let mut out_r = new_lum + (r - lum) * sat - 0.055 * cool_mask;
+    let mut out_g = new_lum + (g - lum) * sat + 0.045 * cool_mask;
+    let mut out_b = new_lum + (b - lum) * sat + 0.015 * cool_mask;
+
+    // For luminous highlights (e.g. pale cream sun), blend slightly toward crisp warm paper-white
+    // so Gallery 3's white microcapsules open up for true highlight contrast.
+    if hi > 0.0 {
+        let pale = 0.28 * hi * hi;
+        out_r += (1.0 - out_r) * pale;
+        out_g += (0.98 - out_g) * pale;
+        out_b += (0.88 - out_b) * pale;
+    }
+
+    [
+        out_r.clamp(0.0, 1.0) * 255.0,
+        out_g.clamp(0.0, 1.0) * 255.0,
+        out_b.clamp(0.0, 1.0) * 255.0,
+    ]
 }
 
 /// Fast separable box blur on a scalar field (2 passes approximates Gaussian blur in O(w*h)).
@@ -4338,5 +4364,31 @@ mod tests {
         let white_res = trace_dynamic_image(&white, &opts).unwrap();
         assert_eq!(white_res.report().final_strokes, 0);
         assert!(rmscene::parse(white_res.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn gallery3_opaque_calibration_counters_teal_drift_and_lifts_sun_highlights() {
+        // Neutral mid-grey stays neutral without green/cyan tinting.
+        let gray = calibrate_opaque_for_eink([120, 120, 120]);
+        assert!((gray[0] - gray[1]).abs() < 0.5 && (gray[1] - gray[2]).abs() < 0.5);
+
+        // Muted slate-teal shifts toward cleaner cyan-green (higher G-R separation) to counter
+        // Gallery 3's lavender-grey drift under warm ambient lighting.
+        let teal_in = [88u8, 120, 132];
+        let teal_out = calibrate_opaque_for_eink(teal_in);
+        let in_gr = f32::from(teal_in[1]) - f32::from(teal_in[0]);
+        let out_gr = teal_out[1] - teal_out[0];
+        assert!(
+            out_gr > in_gr + 18.0,
+            "expected stronger teal green-red separation: in={in_gr}, out={out_gr}"
+        );
+
+        // Luminous cream sun separates cleanly from warm apricot sky.
+        let sky = calibrate_opaque_for_eink([236, 186, 126]);
+        let sun = calibrate_opaque_for_eink([248, 226, 168]);
+        assert!(
+            rgb_l2_dist(sun, sky) > 36.0 && sun[2] > sky[2] + 45.0,
+            "expected crisp sun-vs-sky separation: sun={sun:?}, sky={sky:?}"
+        );
     }
 }
