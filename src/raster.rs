@@ -505,15 +505,15 @@ impl TraceOptions {
                 wash_colors: 12,
                 wash_spacing: 14.0,
                 wash_passes: 3,
-                shading_tool: BrushTool::Pencil,
-                shading_highlight_cutoff: 0.55,
+                shading_tool: BrushTool::Paintbrush,
+                shading_highlight_cutoff: 0.26,
                 shading_spacing: 16.0,
-                shading_levels: 2,
+                shading_levels: 3,
                 structure_aligned_shading: true,
                 linework_tool: BrushTool::Paintbrush,
                 linework_color: None,
-                edge_threshold: 0.26,
-                simplify_tolerance: 1.6,
+                edge_threshold: 0.24,
+                simplify_tolerance: 1.5,
                 curvature_weight: 0.7,
                 min_contour_pixels: 5,
                 budget: StrokeBudget::unlimited()
@@ -803,20 +803,20 @@ pub fn trace_dynamic_image(image: &DynamicImage, options: &TraceOptions) -> Resu
 
     let total_budget = options.budget.max_strokes.unwrap_or(10_000);
     let wash_budget = match (options.enable_shading, options.enable_linework) {
-        (true, true) => ((total_budget as f32) * 0.74).round().max(16.0) as usize,
+        (true, true) => ((total_budget as f32) * 0.64).round().max(16.0) as usize,
         (false, true) => ((total_budget as f32) * 0.80).round().max(16.0) as usize,
-        (true, false) => ((total_budget as f32) * 0.78).round().max(16.0) as usize,
+        (true, false) => ((total_budget as f32) * 0.76).round().max(16.0) as usize,
         (false, false) => total_budget,
     };
     let shading_budget = match (options.enable_washes, options.enable_linework) {
-        (true, true) => ((total_budget as f32) * 0.12).round().max(16.0) as usize,
+        (true, true) => ((total_budget as f32) * 0.22).round().max(16.0) as usize,
         (false, true) => ((total_budget as f32) * 0.74).round().max(16.0) as usize,
-        (true, false) => ((total_budget as f32) * 0.22).round().max(16.0) as usize,
+        (true, false) => ((total_budget as f32) * 0.24).round().max(16.0) as usize,
         (false, false) => total_budget,
     };
     let linework_budget = match (options.enable_washes, options.enable_shading) {
         (false, false) => total_budget,
-        _ => ((total_budget as f32) * 0.22).round().max(16.0) as usize,
+        _ => ((total_budget as f32) * 0.18).round().max(16.0) as usize,
     };
 
     let mut layers = Vec::new();
@@ -1595,15 +1595,30 @@ fn subtractive_deficit(cur: [f32; 3], target: [f32; 3]) -> f32 {
     (0.299 * dr * dr + 0.587 * dg * dg + 0.114 * db * db).sqrt()
 }
 
-/// Gentle Gallery 3 reflective e-ink tone calibration: lifts compressed midtones slightly while
-/// preserving paper whites and letting opaque dark ink carry deep shadows.
+/// Gallery 3 reflective e-ink tone and chroma calibration:
+/// - Anchors deep shadows (`L < 0.14`) so dark silhouettes retain punchy contrast.
+/// - Lifts compressed reflective midtones (`L in 0.20..0.85`) so skies and misty valleys stay airy.
+/// - Boosts saturation (~1.36x, extra cool-hue preservation for teal/cyan/blue) to counteract
+///   Gallery 3's desaturation of cool tones toward warm grey-purple.
 fn calibrate_for_eink(rgb: [u8; 3]) -> [f32; 3] {
-    let lift = |v: u8| -> f32 {
-        let n = (f32::from(v) / 255.0).clamp(0.0, 1.0);
-        // Gamma 0.82 lifts crushed reflective midtones without washing out rich hues.
-        (n.powf(0.82) * 255.0).clamp(0.0, 255.0)
-    };
-    [lift(rgb[0]), lift(rgb[1]), lift(rgb[2])]
+    let r = f32::from(rgb[0]) / 255.0;
+    let g = f32::from(rgb[1]) / 255.0;
+    let b = f32::from(rgb[2]) / 255.0;
+    let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
+
+    // Smooth S-curve midtone lift: keeps deep shadows (<0.14) dark while lifting midtones.
+    let lift_window = ((lum - 0.10) / 0.82).clamp(0.0, 1.0);
+    let midtone_boost = 0.14 * (lift_window * PI).sin();
+    let new_lum = (lum + midtone_boost).clamp(0.0, 1.0);
+
+    // Stronger saturation preservation on cool blue/teal hues, which Gallery 3 desaturates most.
+    let coolness = ((b - r).max(0.0) + 0.5 * (g - r).max(0.0)).clamp(0.0, 1.0);
+    let sat = 1.36 + 0.22 * coolness;
+
+    let out_r = (new_lum + (r - lum) * sat).clamp(0.0, 1.0);
+    let out_g = (new_lum + (g - lum) * sat).clamp(0.0, 1.0);
+    let out_b = (new_lum + (b - lum) * sat).clamp(0.0, 1.0);
+    [out_r * 255.0, out_g * 255.0, out_b * 255.0]
 }
 
 fn rgb_l2_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -2334,9 +2349,9 @@ fn generate_shading(
         );
     }
 
-    // When `washes` is enabled (Painterly), add focused dark shadow modeling where SimCanvas is
-    // still brighter than deep shadows (pine canopy, cliff faces, foreground ferns) without
-    // muddying the bright sky or glowing sun.
+    // When `washes` is enabled (Painterly), mass in true opaque Black shadow silhouettes and
+    // dark foreground foliage/cliff planes where Shader washes cap out as matte charcoal on
+    // Gallery 3, while leaving midtone hills, mist, and sky completely clean.
     let w = img.width;
     let h = img.height;
     let scale_unit = (framing.bounds.width / 1500.0).clamp(0.45, 1.35);
@@ -2344,14 +2359,15 @@ fn generate_shading(
     let mut rng = SeededRng::new(options.seed ^ 0x5348_4144);
     let mut strokes = Vec::new();
 
-    let shadow_cutoff = options.shading_highlight_cutoff.min(0.48);
-    let passes: [(f32, f32, f32, usize); 2] = [
-        (11.0 * scale_unit, shadow_cutoff, 0.85, 10),
-        (5.2 * scale_unit, shadow_cutoff * 0.65, 0.92, 9),
+    let shadow_cutoff = options.shading_highlight_cutoff.min(0.32);
+    let passes: [(f32, f32, f32, usize); 3] = [
+        (14.5 * scale_unit, shadow_cutoff, 0.72, 12),
+        (7.5 * scale_unit, shadow_cutoff * 0.82, 0.80, 10),
+        (4.0 * scale_unit, shadow_cutoff * 0.65, 0.88, 9),
     ];
 
     let gray_rgb: Vec<[f32; 3]> = img
-        .smooth_lum
+        .lum
         .iter()
         .map(|&l| {
             let v = l * 255.0;
@@ -2362,14 +2378,14 @@ fn generate_shading(
 
     for (pass_idx, &(width_rm, lum_max, grid_mult, max_steps)) in passes
         .iter()
-        .take(options.shading_levels.min(2))
+        .take(options.shading_levels.min(3))
         .enumerate()
     {
         if strokes.len() >= stroke_budget || lum_max <= 0.02 {
             break;
         }
-        let radius_px = (width_rm * 0.5 * px_per_rm).max(0.9);
-        let cell_px = (radius_px * grid_mult * 2.2).max(2.5);
+        let radius_px = (width_rm * 0.5 * px_per_rm).max(0.85);
+        let cell_px = (radius_px * grid_mult * 2.0).max(2.2);
         let cols = ((w as f32) / cell_px).ceil().max(1.0) as usize;
         let rows = ((h as f32) / cell_px).ceil().max(1.0) as usize;
         let mut cells: Vec<(usize, usize)> = Vec::with_capacity(cols * rows);
@@ -2398,12 +2414,12 @@ fn generate_shading(
                 let row = py * w;
                 for px in x0..x1 {
                     let idx = row + px;
-                    let tgt_l = img.smooth_lum[idx];
+                    let tgt_l = img.lum[idx];
                     if tgt_l >= lum_max {
                         continue;
                     }
                     let sim_l = sim.pixel_lum(px, py);
-                    let deficit = (sim_l - tgt_l).max(0.0) + (lum_max - tgt_l) * 0.25;
+                    let deficit = (sim_l - tgt_l).max(0.0) + (lum_max - tgt_l) * 0.45;
                     if deficit > best_deficit {
                         best_deficit = deficit;
                         best_xy = (px, py);
@@ -2411,12 +2427,12 @@ fn generate_shading(
                 }
             }
 
-            if best_deficit < 0.06 {
+            if best_deficit < 0.05 {
                 continue;
             }
 
             let seed_idx = best_xy.1 * w + best_xy.0;
-            let tgt_l = img.smooth_lum[seed_idx];
+            let tgt_l = img.lum[seed_idx];
             let target_gray = [tgt_l * 255.0; 3];
             let work_pts = trace_curved_brush_stroke(
                 best_xy.0 as f32 + 0.5,
@@ -2428,33 +2444,41 @@ fn generate_shading(
                 &gx,
                 &gy,
                 radius_px,
-                38.0,
+                32.0,
                 max_steps,
                 &mut rng,
             );
-            let native_pts: Vec<Vec2> = work_pts
+            // Keep opaque black shadow strokes strictly inside dark shadow regions.
+            let dark_pts: Vec<(f32, f32)> = work_pts
+                .into_iter()
+                .filter(|&(fx, fy)| {
+                    let ix = (fx.floor() as isize).clamp(0, (w - 1) as isize) as usize;
+                    let iy = (fy.floor() as isize).clamp(0, (h - 1) as isize) as usize;
+                    img.lum[iy * w + ix] < lum_max + 0.03
+                })
+                .collect();
+            if dark_pts.len() < 2 {
+                continue;
+            }
+
+            let native_pts: Vec<Vec2> = dark_pts
                 .iter()
                 .map(|&(fx, fy)| framing.work_to_native(fx, fy, w, h, canvas))
                 .collect();
 
             let darkness = ((lum_max - tgt_l) / lum_max.max(0.05)).clamp(0.0, 1.0);
-            let pressure = (0.38 + 0.56 * darkness + 0.06 * pass_idx as f32).clamp(0.25, 0.96);
-            let ink_color = if tgt_l < 0.24 {
-                InkColor::Named(NamedColor::Black)
-            } else {
-                InkColor::Grayscale((tgt_l * 0.55).clamp(0.04, 0.45))
-            };
+            let pressure = (0.72 + 0.26 * darkness).clamp(0.62, 0.98);
 
             let brush = BrushConfig::preset(options.shading_tool)
-                .color(ink_color)
-                .base_width(width_rm.clamp(2.0, 18.0))
+                .color(InkColor::Named(NamedColor::Black))
+                .base_width(width_rm.clamp(2.2, 20.0))
                 .pressure(DynamicsCurve::bell(
-                    (pressure * 0.65).max(0.20),
+                    (pressure * 0.80).max(0.45),
                     pressure,
                     0.5,
                 ))
-                .spacing((width_rm * 0.55).clamp(3.0, 10.0))
-                .taper(TaperEnvelope::symmetric(0.14, 0.42))
+                .spacing((width_rm * 0.45).clamp(2.5, 9.0))
+                .taper(TaperEnvelope::symmetric(0.14, 0.45))
                 .jitter(JitterConfig::subtle())
                 .seed(options.seed ^ 0x4841_5443 ^ (pass_idx as u64));
 
@@ -2464,8 +2488,8 @@ fn generate_shading(
                 next_salt(stroke_salt),
             )?);
 
-            let sim_a = (0.20 + 0.55 * pressure).clamp(0.15, 0.80);
-            sim.paint_polyline(&work_pts, radius_px, [18.0, 18.0, 18.0], sim_a, false);
+            let sim_a = (0.55 + 0.40 * pressure).clamp(0.50, 0.96);
+            sim.paint_polyline(&dark_pts, radius_px, [10.0, 10.0, 10.0], sim_a, false);
         }
     }
 
