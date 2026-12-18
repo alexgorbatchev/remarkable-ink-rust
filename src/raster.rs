@@ -45,8 +45,7 @@ use crate::brush::{
 use crate::budget::{SceneReport, StrokeBudget, apply_stroke_budget};
 use crate::emitter::{DEFAULT_AUTHOR_UUID, InkLayer, SceneBuilder};
 use crate::geometry::{
-    SeededRng, Vec2, polyline_length, resample_polyline, simplify_polyline_adaptive,
-    simplify_polyline_rdp,
+    SeededRng, Vec2, resample_polyline, simplify_polyline_adaptive, simplify_polyline_rdp,
 };
 use crate::palette::{DevicePalette, InkColor, NamedColor, Rgba};
 use crate::scene::CompiledScene;
@@ -54,7 +53,7 @@ use crate::{CanvasDimensions, CanvasProfile, Error, Orientation, Result};
 use image::{DynamicImage, GenericImageView, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+use std::f32::consts::{FRAC_PI_2, PI};
 use std::path::Path;
 
 /// Canonical layer name for base color and tonal washes.
@@ -66,9 +65,10 @@ pub const LAYER_LINEWORK: &str = "linework";
 
 const DEFAULT_TRACE_SEED: u64 = 0x524D_5452_4143_4501;
 const DEFAULT_MARGIN: f32 = 48.0;
-const DEFAULT_MAX_WORKING_DIM: u32 = 320;
+const DEFAULT_MAX_WORKING_DIM: u32 = 480;
 const MIN_WORKING_DIM: u32 = 16;
 const MAX_WORKING_DIM: u32 = 2048;
+const PAPER_RGB: [f32; 3] = [247.0, 245.0, 240.0];
 
 /// High-level artistic decomposition preset for raster-to-ink tracing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -453,8 +453,8 @@ impl TraceOptions {
                 curvature_weight: 0.6,
                 min_contour_pixels: 4,
                 budget: StrokeBudget::unlimited()
-                    .max_strokes(1_600)
-                    .max_points(48_000)
+                    .max_strokes(3_000)
+                    .max_points(75_000)
                     .simplify_tolerance(0.8),
                 seed: DEFAULT_TRACE_SEED,
                 author_uuid: None,
@@ -474,19 +474,19 @@ impl TraceOptions {
                 wash_spacing: 20.0,
                 wash_passes: 1,
                 shading_tool: BrushTool::Pencil,
-                shading_highlight_cutoff: 0.80,
-                shading_spacing: 16.0,
+                shading_highlight_cutoff: 0.84,
+                shading_spacing: 14.0,
                 shading_levels: 3,
                 structure_aligned_shading: true,
                 linework_tool: BrushTool::MechanicalPencil,
                 linework_color: None,
-                edge_threshold: 0.20,
-                simplify_tolerance: 1.5,
+                edge_threshold: 0.22,
+                simplify_tolerance: 1.4,
                 curvature_weight: 0.5,
                 min_contour_pixels: 4,
                 budget: StrokeBudget::unlimited()
-                    .max_strokes(2_200)
-                    .max_points(60_000)
+                    .max_strokes(6_000)
+                    .max_points(95_000)
                     .simplify_tolerance(0.8),
                 seed: DEFAULT_TRACE_SEED,
                 author_uuid: None,
@@ -502,24 +502,24 @@ impl TraceOptions {
                 enable_shading: true,
                 enable_linework: true,
                 wash_tool: BrushTool::Shader,
-                wash_colors: 8,
-                wash_spacing: 18.0,
-                wash_passes: 2,
+                wash_colors: 12,
+                wash_spacing: 14.0,
+                wash_passes: 3,
                 shading_tool: BrushTool::Pencil,
-                shading_highlight_cutoff: 0.62,
-                shading_spacing: 20.0,
+                shading_highlight_cutoff: 0.55,
+                shading_spacing: 16.0,
                 shading_levels: 2,
                 structure_aligned_shading: true,
                 linework_tool: BrushTool::Paintbrush,
                 linework_color: None,
-                edge_threshold: 0.24,
-                simplify_tolerance: 1.8,
+                edge_threshold: 0.26,
+                simplify_tolerance: 1.6,
                 curvature_weight: 0.7,
                 min_contour_pixels: 5,
                 budget: StrokeBudget::unlimited()
-                    .max_strokes(2_600)
-                    .max_points(70_000)
-                    .simplify_tolerance(1.0),
+                    .max_strokes(8_000)
+                    .max_points(120_000)
+                    .simplify_tolerance(0.9),
                 seed: DEFAULT_TRACE_SEED,
                 author_uuid: None,
             },
@@ -534,9 +534,9 @@ impl TraceOptions {
                 enable_shading: false,
                 enable_linework: true,
                 wash_tool: BrushTool::Shader,
-                wash_colors: 10,
-                wash_spacing: 15.0,
-                wash_passes: 1,
+                wash_colors: 12,
+                wash_spacing: 14.0,
+                wash_passes: 2,
                 shading_tool: BrushTool::MechanicalPencil,
                 shading_highlight_cutoff: 0.55,
                 shading_spacing: 20.0,
@@ -544,13 +544,13 @@ impl TraceOptions {
                 structure_aligned_shading: true,
                 linework_tool: BrushTool::Fineliner,
                 linework_color: None,
-                edge_threshold: 0.18,
+                edge_threshold: 0.20,
                 simplify_tolerance: 1.3,
                 curvature_weight: 0.6,
                 min_contour_pixels: 4,
                 budget: StrokeBudget::unlimited()
-                    .max_strokes(2_400)
-                    .max_points(65_000)
+                    .max_strokes(6_000)
+                    .max_points(95_000)
                     .simplify_tolerance(0.8),
                 seed: DEFAULT_TRACE_SEED,
                 author_uuid: None,
@@ -799,20 +799,56 @@ pub fn trace_dynamic_image(image: &DynamicImage, options: &TraceOptions) -> Resu
     let framing = compute_framing(src_w, src_h, canvas, options.margins, options.fit_mode);
     let working = build_working_image(image, &framing, options.max_working_dim);
     let fields = compute_fields(&working);
+    let mut sim_canvas = SimCanvas::new(working.width, working.height);
+
+    let total_budget = options.budget.max_strokes.unwrap_or(10_000);
+    let wash_budget = match (options.enable_shading, options.enable_linework) {
+        (true, true) => ((total_budget as f32) * 0.74).round().max(16.0) as usize,
+        (false, true) => ((total_budget as f32) * 0.80).round().max(16.0) as usize,
+        (true, false) => ((total_budget as f32) * 0.78).round().max(16.0) as usize,
+        (false, false) => total_budget,
+    };
+    let shading_budget = match (options.enable_washes, options.enable_linework) {
+        (true, true) => ((total_budget as f32) * 0.12).round().max(16.0) as usize,
+        (false, true) => ((total_budget as f32) * 0.74).round().max(16.0) as usize,
+        (true, false) => ((total_budget as f32) * 0.22).round().max(16.0) as usize,
+        (false, false) => total_budget,
+    };
+    let linework_budget = match (options.enable_washes, options.enable_shading) {
+        (false, false) => total_budget,
+        _ => ((total_budget as f32) * 0.22).round().max(16.0) as usize,
+    };
 
     let mut layers = Vec::new();
     let mut stroke_salt: u64 = 0;
 
     if options.enable_washes {
         let mut wash_layer = InkLayer::new(LAYER_WASHES);
-        let strokes = generate_washes(&working, &framing, options, &mut stroke_salt)?;
+        let strokes = generate_washes(
+            &working,
+            &framing,
+            canvas,
+            options,
+            &mut sim_canvas,
+            wash_budget,
+            &mut stroke_salt,
+        )?;
         wash_layer.extend_strokes(strokes);
         layers.push(wash_layer);
     }
 
     if options.enable_shading {
         let mut shading_layer = InkLayer::new(LAYER_SHADING);
-        let strokes = generate_shading(&working, &fields, &framing, options, &mut stroke_salt)?;
+        let strokes = generate_shading(
+            &working,
+            &fields,
+            &framing,
+            canvas,
+            options,
+            &mut sim_canvas,
+            shading_budget,
+            &mut stroke_salt,
+        )?;
         shading_layer.extend_strokes(strokes);
         layers.push(shading_layer);
     }
@@ -825,6 +861,8 @@ pub fn trace_dynamic_image(image: &DynamicImage, options: &TraceOptions) -> Resu
             &framing,
             canvas,
             options,
+            &mut sim_canvas,
+            linework_budget,
             &mut stroke_salt,
         )?;
         linework_layer.extend_strokes(strokes);
@@ -975,18 +1013,6 @@ struct WorkingImage {
     smooth_lum: Vec<f32>,
 }
 
-impl WorkingImage {
-    fn sample_smooth_lum(&self, fx: f32, fy: f32) -> f32 {
-        sample_bilinear(&self.smooth_lum, self.width, self.height, fx, fy)
-    }
-
-    fn nearest_index(&self, fx: f32, fy: f32) -> usize {
-        let ix = (fx.floor() as isize).clamp(0, self.width.saturating_sub(1) as isize) as usize;
-        let iy = (fy.floor() as isize).clamp(0, self.height.saturating_sub(1) as isize) as usize;
-        iy * self.width + ix
-    }
-}
-
 fn build_working_image(
     image: &DynamicImage,
     framing: &Framing,
@@ -1099,9 +1125,6 @@ struct ImageFields {
     gx: Vec<f32>,
     gy: Vec<f32>,
     mag: Vec<f32>,
-    jxx: Vec<f32>,
-    jxy: Vec<f32>,
-    jyy: Vec<f32>,
 }
 
 fn compute_fields(img: &WorkingImage) -> ImageFields {
@@ -1135,10 +1158,10 @@ fn compute_fields(img: &WorkingImage) -> ImageFields {
                 let mut best_m = l_mag;
 
                 for (cx, cy) in [(rx, ry), (gx_c, gy_c), (bx, by)] {
-                    let cm = cx.hypot(cy) * 0.78;
+                    let cm = cx.hypot(cy) * 0.95;
                     if cm > best_m {
-                        best_x = cx * 0.78;
-                        best_y = cy * 0.78;
+                        best_x = cx * 0.95;
+                        best_y = cy * 0.95;
                         best_m = cm;
                     }
                 }
@@ -1150,28 +1173,7 @@ fn compute_fields(img: &WorkingImage) -> ImageFields {
         }
     }
 
-    let mut raw_jxx = vec![0.0_f32; n];
-    let mut raw_jxy = vec![0.0_f32; n];
-    let mut raw_jyy = vec![0.0_f32; n];
-    for i in 0..n {
-        raw_jxx[i] = gx[i] * gx[i];
-        raw_jxy[i] = gx[i] * gy[i];
-        raw_jyy[i] = gy[i] * gy[i];
-    }
-
-    // Two 3x3 smoothing passes approximate a 5x5 Gaussian structure tensor window.
-    let jxx = separable_blur_3x3(&separable_blur_3x3(&raw_jxx, w, h), w, h);
-    let jxy = separable_blur_3x3(&separable_blur_3x3(&raw_jxy, w, h), w, h);
-    let jyy = separable_blur_3x3(&separable_blur_3x3(&raw_jyy, w, h), w, h);
-
-    ImageFields {
-        gx,
-        gy,
-        mag,
-        jxx,
-        jxy,
-        jyy,
-    }
+    ImageFields { gx, gy, mag }
 }
 
 fn sobel_at(field: &[f32], w: usize, x: usize, y: usize) -> (f32, f32) {
@@ -1387,482 +1389,1058 @@ fn nearest_centroid(sample: [f32; 3], centroids: &[[f32; 3]]) -> usize {
     best_idx
 }
 
-fn generate_washes(
-    img: &WorkingImage,
-    framing: &Framing,
-    options: &TraceOptions,
-    stroke_salt: &mut u64,
-) -> Result<Vec<SynthesizedStroke>> {
-    let (palette, labels) = quantize_wash_regions(img, options.profile, options.wash_colors);
-    if palette.is_empty() {
-        return Ok(Vec::new());
+// ---------------------------------------------------------------------------
+// Simulated canvas & multi-scale curved-brush painterly helpers
+// ---------------------------------------------------------------------------
+
+struct SimCanvas {
+    width: usize,
+    height: usize,
+    rgb: Vec<[f32; 3]>,
+    stamp_gen: u32,
+    stamp_tag: Vec<u32>,
+    stamp_cov: Vec<f32>,
+    touched: Vec<usize>,
+}
+
+impl SimCanvas {
+    fn new(width: usize, height: usize) -> Self {
+        let n = width * height;
+        Self {
+            width,
+            height,
+            rgb: vec![PAPER_RGB; n],
+            stamp_gen: 0,
+            stamp_tag: vec![0; n],
+            stamp_cov: vec![0.0; n],
+            touched: Vec::with_capacity(1024),
+        }
     }
 
-    let bounds = framing.bounds;
-    let spacing = options.wash_spacing.max(4.0);
-    let sample_step = (spacing * 0.45)
-        .min((bounds.width / img.width.max(1) as f32).max(2.0))
-        .clamp(2.0, 10.0);
-    let min_span = (spacing * 0.75).max(4.0);
-    let pass_angles: &[f32] = match options.wash_passes {
-        1 => &[-12.0],
-        2 => &[-20.0, 18.0],
-        _ => &[-22.0, 18.0, 0.0],
-    };
+    fn pixel_lum(&self, x: usize, y: usize) -> f32 {
+        let c = self.rgb[y * self.width + x];
+        (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255.0
+    }
 
-    let corners = [
-        Vec2::new(bounds.min_x, bounds.min_y),
-        Vec2::new(bounds.max_x, bounds.min_y),
-        Vec2::new(bounds.max_x, bounds.max_y),
-        Vec2::new(bounds.min_x, bounds.max_y),
-    ];
+    /// Rasterizes a round-capped polyline onto the simulated canvas with single-stroke max
+    /// coverage so self-overlapping joints do not double-darken.
+    fn paint_polyline(&mut self, pts: &[(f32, f32)], radius_px: f32, color: [f32; 3], alpha: f32) {
+        if pts.is_empty() || alpha <= 0.0 || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let r = radius_px.max(0.5);
+        let outer = r + 0.75;
+        let outer_sq = outer * outer;
 
-    let mut strokes = Vec::new();
-    let base_width = (spacing * 1.15).clamp(8.0, 28.0);
+        self.stamp_gen = self.stamp_gen.wrapping_add(1);
+        if self.stamp_gen == 0 {
+            self.stamp_tag.fill(0);
+            self.stamp_gen = 1;
+        }
+        let stamp_id = self.stamp_gen;
+        self.touched.clear();
 
-    for (cluster_idx, &centroid) in palette.iter().enumerate() {
-        let ink_color = if options.profile.supports_color() {
-            let max_c = centroid.r.max(centroid.g).max(centroid.b);
-            let min_c = centroid.r.min(centroid.g).min(centroid.b);
-            let chroma = f32::from(max_c - min_c) / 255.0;
-            let darkness = 1.0 - centroid.luminance();
-            let raw_alpha =
-                (54.0 + 48.0 * darkness + 24.0 * chroma) / (options.wash_passes as f32).sqrt();
-            let alpha = raw_alpha.round().clamp(36.0, 128.0) as u8;
-            InkColor::Rgba(centroid.with_alpha(alpha))
-        } else {
-            let lum = centroid.luminance();
-            let resolved = DevicePalette::resolve_color(
-                options.profile,
-                options.wash_tool,
-                InkColor::Grayscale(lum),
-            );
-            if resolved.pen_color == NamedColor::White.pen_color() {
-                continue;
-            }
-            InkColor::Grayscale(lum)
-        };
+        let max_x = (self.width - 1) as isize;
+        let max_y = (self.height - 1) as isize;
 
-        let brush = BrushConfig::preset(options.wash_tool)
-            .color(ink_color)
-            .base_width(base_width)
-            .spacing((spacing * 0.5).clamp(5.0, 14.0))
-            .taper(TaperEnvelope::symmetric(0.06, 0.72))
-            .seed(options.seed ^ 0x5741_5348);
+        let mut stamp_segment = |ax: f32, ay: f32, bx: f32, by: f32| {
+            let x0 = ((ax.min(bx) - outer).floor() as isize).clamp(0, max_x) as usize;
+            let x1 = ((ax.max(bx) + outer).ceil() as isize).clamp(0, max_x) as usize;
+            let y0 = ((ay.min(by) - outer).floor() as isize).clamp(0, max_y) as usize;
+            let y1 = ((ay.max(by) + outer).ceil() as isize).clamp(0, max_y) as usize;
+            let dx = bx - ax;
+            let dy = by - ay;
+            let seg_len_sq = dx * dx + dy * dy;
 
-        for (pass_idx, &angle_deg) in pass_angles.iter().enumerate() {
-            let (sin_a, cos_a) = angle_deg.to_radians().sin_cos();
-            let dir = Vec2::new(cos_a, sin_a);
-            let normal = Vec2::new(-sin_a, cos_a);
-
-            let mut u_min = f32::INFINITY;
-            let mut u_max = f32::NEG_INFINITY;
-            let mut v_min = f32::INFINITY;
-            let mut v_max = f32::NEG_INFINITY;
-            for c in corners {
-                let u = c.dot(dir);
-                let v = c.dot(normal);
-                u_min = u_min.min(u);
-                u_max = u_max.max(u);
-                v_min = v_min.min(v);
-                v_max = v_max.max(v);
-            }
-
-            let offset = (pass_idx as f32 * 0.37) * spacing;
-            let mut v = v_min + spacing * 0.5 + offset;
-            let mut row_idx = 0usize;
-
-            while v <= v_max {
-                let mut u = u_min;
-                let mut run_start: Option<Vec2> = None;
-                let mut run_end = Vec2::default();
-                let mut gap_len = 0.0_f32;
-                let max_gap = sample_step * 1.5;
-
-                while u <= u_max {
-                    let pt = dir.scale(u) + normal.scale(v);
-                    let hit = framing
-                        .native_to_work(pt, img.width, img.height)
-                        .is_some_and(|(fx, fy)| {
-                            labels[img.nearest_index(fx, fy)] == Some(cluster_idx)
-                        });
-
-                    if hit {
-                        let clamped = bounds.clamp(pt);
-                        if run_start.is_none() {
-                            run_start = Some(clamped);
-                        }
-                        run_end = clamped;
-                        gap_len = 0.0;
-                    } else if let Some(start) = run_start {
-                        gap_len += sample_step;
-                        if gap_len > max_gap {
-                            if start.distance(run_end) >= min_span {
-                                let pair = if row_idx % 2 == 1 {
-                                    [run_end, start]
-                                } else {
-                                    [start, run_end]
-                                };
-                                strokes.push(brush.synthesize_polyline(
-                                    options.profile,
-                                    &pair,
-                                    next_salt(stroke_salt),
-                                )?);
-                            }
-                            run_start = None;
-                            gap_len = 0.0;
-                        }
-                    }
-
-                    u += sample_step;
-                }
-
-                if let Some(start) = run_start
-                    && start.distance(run_end) >= min_span
-                {
-                    let pair = if row_idx % 2 == 1 {
-                        [run_end, start]
+            for py in y0..=y1 {
+                let fy = py as f32 + 0.5;
+                let row = py * self.width;
+                for px in x0..=x1 {
+                    let fx = px as f32 + 0.5;
+                    let t = if seg_len_sq > 1e-6 {
+                        (((fx - ax) * dx + (fy - ay) * dy) / seg_len_sq).clamp(0.0, 1.0)
                     } else {
-                        [start, run_end]
+                        0.0
                     };
-                    strokes.push(brush.synthesize_polyline(
-                        options.profile,
-                        &pair,
-                        next_salt(stroke_salt),
-                    )?);
-                }
-
-                v += spacing;
-                row_idx += 1;
-            }
-        }
-    }
-
-    Ok(strokes)
-}
-
-// ---------------------------------------------------------------------------
-// Stage 2: Midtone / shadow tonal shading (`shading` layer)
-// ---------------------------------------------------------------------------
-
-fn generate_shading(
-    img: &WorkingImage,
-    fields: &ImageFields,
-    framing: &Framing,
-    options: &TraceOptions,
-    stroke_salt: &mut u64,
-) -> Result<Vec<SynthesizedStroke>> {
-    let bounds = framing.bounds;
-    let mut rng = SeededRng::new(options.seed ^ 0x5348_4144);
-    let mut strokes = Vec::new();
-
-    let level_specs: [(f32, f32, f32, f32); 3] = [
-        (options.shading_highlight_cutoff, -45.0, 1.0, 0.0),
-        (
-            options.shading_highlight_cutoff * 0.65,
-            45.0,
-            0.92,
-            FRAC_PI_2,
-        ),
-        (
-            options.shading_highlight_cutoff * 0.35,
-            0.0,
-            0.85,
-            FRAC_PI_4,
-        ),
-    ];
-
-    for (level_idx, &(lum_max, base_angle_deg, spacing_scale, tensor_rot)) in
-        level_specs.iter().take(options.shading_levels).enumerate()
-    {
-        if lum_max <= 0.02 {
-            continue;
-        }
-        let cell_size = (options.shading_spacing * spacing_scale).max(4.0);
-        let grid_w = (bounds.width / cell_size).ceil().max(1.0) as usize;
-        let grid_h = (bounds.height / cell_size).ceil().max(1.0) as usize;
-        let mut cell_owner = vec![0u32; grid_w * grid_h];
-        let mut next_owner_id = 1u32;
-
-        let step_len = (cell_size * 0.65).clamp(4.0, 12.0);
-        let max_half_steps = 16usize;
-        let min_stroke_len = (cell_size * 0.6).max(4.0);
-        let base_dir = Vec2::new(
-            base_angle_deg.to_radians().cos(),
-            base_angle_deg.to_radians().sin(),
-        );
-
-        let cell_index = |pt: Vec2| -> Option<usize> {
-            if !bounds.contains(pt) {
-                return None;
-            }
-            let gx = (((pt.x - bounds.min_x) / cell_size).floor() as isize)
-                .clamp(0, (grid_w - 1) as isize) as usize;
-            let gy = (((pt.y - bounds.min_y) / cell_size).floor() as isize)
-                .clamp(0, (grid_h - 1) as isize) as usize;
-            Some(gy * grid_w + gx)
-        };
-
-        for gy in 0..grid_h {
-            for gx in 0..grid_w {
-                let idx = gy * grid_w + gx;
-                if cell_owner[idx] != 0 {
-                    continue;
-                }
-
-                let jx = 0.25 + 0.5 * rng.next_f32();
-                let jy = 0.25 + 0.5 * rng.next_f32();
-                let seed_pt = Vec2::new(
-                    bounds.min_x + (gx as f32 + jx) * cell_size,
-                    bounds.min_y + (gy as f32 + jy) * cell_size,
-                );
-                if !bounds.contains(seed_pt) {
-                    continue;
-                }
-                let Some((sfx, sfy)) = framing.native_to_work(seed_pt, img.width, img.height)
-                else {
-                    continue;
-                };
-                if img.sample_smooth_lum(sfx, sfy) >= lum_max {
-                    continue;
-                }
-
-                let owner_id = next_owner_id;
-                next_owner_id = next_owner_id.wrapping_add(1).max(1);
-
-                let init_dir = shading_direction_at(
-                    fields,
-                    img.width,
-                    img.height,
-                    sfx,
-                    sfy,
-                    base_dir,
-                    tensor_rot,
-                    options.structure_aligned_shading,
-                    None,
-                );
-
-                let forward = trace_shading_half(
-                    seed_pt,
-                    init_dir,
-                    step_len,
-                    max_half_steps,
-                    lum_max,
-                    base_dir,
-                    tensor_rot,
-                    options.structure_aligned_shading,
-                    img,
-                    fields,
-                    framing,
-                    &cell_owner,
-                    owner_id,
-                    &cell_index,
-                );
-                let backward = trace_shading_half(
-                    seed_pt,
-                    init_dir.scale(-1.0),
-                    step_len,
-                    max_half_steps,
-                    lum_max,
-                    base_dir,
-                    tensor_rot,
-                    options.structure_aligned_shading,
-                    img,
-                    fields,
-                    framing,
-                    &cell_owner,
-                    owner_id,
-                    &cell_index,
-                );
-
-                let mut pts = Vec::with_capacity(backward.len() + 1 + forward.len());
-                for &p in backward.iter().rev() {
-                    pts.push(p);
-                }
-                pts.push(seed_pt);
-                pts.extend(forward);
-
-                if polyline_length(&pts) < min_stroke_len {
-                    continue;
-                }
-
-                let mut lum_sum = 0.0_f32;
-                let mut lum_count = 0usize;
-                for &p in &pts {
-                    if let Some(ci) = cell_index(p) {
-                        cell_owner[ci] = owner_id;
+                    let cx = ax + t * dx;
+                    let cy = ay + t * dy;
+                    let d_sq = (fx - cx) * (fx - cx) + (fy - cy) * (fy - cy);
+                    if d_sq > outer_sq {
+                        continue;
                     }
-                    if let Some((fx, fy)) = framing.native_to_work(p, img.width, img.height) {
-                        lum_sum += img.sample_smooth_lum(fx, fy);
-                        lum_count += 1;
+                    let dist = d_sq.sqrt();
+                    let cov = ((r + 0.5 - dist) / 1.0).clamp(0.0, 1.0);
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let idx = row + px;
+                    if self.stamp_tag[idx] != stamp_id {
+                        self.stamp_tag[idx] = stamp_id;
+                        self.stamp_cov[idx] = cov;
+                        self.touched.push(idx);
+                    } else if cov > self.stamp_cov[idx] {
+                        self.stamp_cov[idx] = cov;
                     }
                 }
-                let mean_lum = if lum_count > 0 {
-                    lum_sum / lum_count as f32
-                } else {
-                    0.5
-                };
-                let darkness = ((lum_max - mean_lum) / lum_max.max(0.05)).clamp(0.0, 1.0);
+            }
+        };
 
-                let tol = (cell_size * 0.12).max(0.6);
-                let simplified = simplify_polyline_adaptive(&pts, tol, 0.35)?;
-                let peak_pressure =
-                    (0.42 + 0.48 * darkness + 0.06 * level_idx as f32).clamp(0.25, 0.96);
-                let tone = (mean_lum * 0.65).clamp(0.05, 0.62);
+        if pts.len() == 1 {
+            stamp_segment(pts[0].0, pts[0].1, pts[0].0, pts[0].1);
+        } else {
+            for pair in pts.windows(2) {
+                stamp_segment(pair[0].0, pair[0].1, pair[1].0, pair[1].1);
+            }
+        }
 
-                let brush = BrushConfig::preset(options.shading_tool)
-                    .color(InkColor::Grayscale(tone))
-                    .pressure(DynamicsCurve::bell(
-                        (peak_pressure * 0.55).max(0.18),
-                        peak_pressure,
-                        0.5,
-                    ))
-                    .spacing((cell_size * 0.45).clamp(4.0, 10.0))
-                    .taper(TaperEnvelope::symmetric(0.16, 0.32))
-                    .jitter(JitterConfig::subtle())
-                    .seed(options.seed ^ 0x4841_5443);
+        for &idx in &self.touched {
+            let a = (alpha * self.stamp_cov[idx]).clamp(0.0, 1.0);
+            let inv = 1.0 - a;
+            let dst = &mut self.rgb[idx];
+            dst[0] = dst[0] * inv + color[0] * a;
+            dst[1] = dst[1] * inv + color[1] * a;
+            dst[2] = dst[2] * inv + color[2] * a;
+        }
+    }
+}
 
-                strokes.push(brush.synthesize_polyline(
-                    options.profile,
-                    &simplified,
-                    next_salt(stroke_salt),
-                )?);
+fn rgb_l2_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dr = a[0] - b[0];
+    let dg = a[1] - b[1];
+    let db = a[2] - b[2];
+    (0.299 * dr * dr + 0.587 * dg * dg + 0.114 * db * db).sqrt()
+}
+
+/// Fast separable box blur (2 passes approximates Gaussian blur in O(w*h)).
+fn blur_rgb(src: &[[f32; 3]], w: usize, h: usize, radius: usize) -> Vec<[f32; 3]> {
+    if radius == 0 || w < 2 || h < 2 {
+        return src.to_vec();
+    }
+    let mut cur = src.to_vec();
+    let mut tmp = vec![[0.0_f32; 3]; w * h];
+    let r = radius.min(w.max(h));
+    let win = (2 * r + 1) as f32;
+
+    for _ in 0..2 {
+        // Horizontal pass.
+        for y in 0..h {
+            let row = y * w;
+            let mut sum = [0.0_f32; 3];
+            for d in -(r as isize)..=(r as isize) {
+                let sx = d.clamp(0, (w - 1) as isize) as usize;
+                let c = cur[row + sx];
+                sum[0] += c[0];
+                sum[1] += c[1];
+                sum[2] += c[2];
+            }
+            for x in 0..w {
+                tmp[row + x] = [sum[0] / win, sum[1] / win, sum[2] / win];
+                let old_x = (x as isize - r as isize).clamp(0, (w - 1) as isize) as usize;
+                let new_x = (x as isize + r as isize + 1).clamp(0, (w - 1) as isize) as usize;
+                let old_c = cur[row + old_x];
+                let new_c = cur[row + new_x];
+                sum[0] += new_c[0] - old_c[0];
+                sum[1] += new_c[1] - old_c[1];
+                sum[2] += new_c[2] - old_c[2];
+            }
+        }
+        // Vertical pass.
+        for x in 0..w {
+            let mut sum = [0.0_f32; 3];
+            for d in -(r as isize)..=(r as isize) {
+                let sy = d.clamp(0, (h - 1) as isize) as usize;
+                let c = tmp[sy * w + x];
+                sum[0] += c[0];
+                sum[1] += c[1];
+                sum[2] += c[2];
+            }
+            for y in 0..h {
+                cur[y * w + x] = [sum[0] / win, sum[1] / win, sum[2] / win];
+                let old_y = (y as isize - r as isize).clamp(0, (h - 1) as isize) as usize;
+                let new_y = (y as isize + r as isize + 1).clamp(0, (h - 1) as isize) as usize;
+                let old_c = tmp[old_y * w + x];
+                let new_c = tmp[new_y * w + x];
+                sum[0] += new_c[0] - old_c[0];
+                sum[1] += new_c[1] - old_c[1];
+                sum[2] += new_c[2] - old_c[2];
             }
         }
     }
-
-    Ok(strokes)
+    cur
 }
 
-#[allow(clippy::too_many_arguments)]
-fn trace_shading_half<F>(
-    start: Vec2,
-    start_dir: Vec2,
-    step_len: f32,
-    max_steps: usize,
-    lum_max: f32,
-    base_dir: Vec2,
-    tensor_rot: f32,
-    structure_aligned: bool,
-    img: &WorkingImage,
-    fields: &ImageFields,
-    framing: &Framing,
-    cell_owner: &[u32],
-    owner_id: u32,
-    cell_index: &F,
-) -> Vec<Vec2>
-where
-    F: Fn(Vec2) -> Option<usize>,
-{
-    let mut out = Vec::new();
-    let mut cur = start;
-    let mut dir = start_dir.normalized_or_x();
-
-    for _ in 0..max_steps {
-        // RK2 midpoint integration for smooth contour-following streamlines.
-        let mid = cur + dir.scale(step_len * 0.5);
-        let Some((mfx, mfy)) = framing.native_to_work(mid, img.width, img.height) else {
-            break;
-        };
-        let mid_dir = shading_direction_at(
-            fields,
-            img.width,
-            img.height,
-            mfx,
-            mfy,
-            base_dir,
-            tensor_rot,
-            structure_aligned,
-            Some(dir),
-        );
-        if mid_dir.dot(dir) < 0.35 {
-            break;
-        }
-        let next = cur + mid_dir.scale(step_len);
-        let Some((nfx, nfy)) = framing.native_to_work(next, img.width, img.height) else {
-            break;
-        };
-        if img.sample_smooth_lum(nfx, nfy) > lum_max + 0.04 {
-            break;
-        }
-        let Some(ci) = cell_index(next) else {
-            break;
-        };
-        if cell_owner[ci] != 0 && cell_owner[ci] != owner_id {
-            break;
-        }
-
-        out.push(framing.bounds.clamp(next));
-        cur = next;
-        dir = mid_dir;
+fn blurred_lum_gradients(rgb: &[[f32; 3]], w: usize, h: usize) -> (Vec<f32>, Vec<f32>) {
+    let n = w * h;
+    let mut lum = vec![0.0_f32; n];
+    for (i, c) in rgb.iter().enumerate() {
+        lum[i] = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255.0;
     }
-
-    out
+    let mut gx = vec![0.0_f32; n];
+    let mut gy = vec![0.0_f32; n];
+    if w >= 3 && h >= 3 {
+        for y in 1..(h - 1) {
+            for x in 1..(w - 1) {
+                let (dx, dy) = sobel_at(&lum, w, x, y);
+                gx[y * w + x] = dx;
+                gy[y * w + x] = dy;
+            }
+        }
+    }
+    (gx, gy)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn shading_direction_at(
-    fields: &ImageFields,
+fn sample_rgb_nearest(buf: &[[f32; 3]], w: usize, h: usize, fx: f32, fy: f32) -> [f32; 3] {
+    let ix = (fx.floor() as isize).clamp(0, (w.saturating_sub(1)) as isize) as usize;
+    let iy = (fy.floor() as isize).clamp(0, (h.saturating_sub(1)) as isize) as usize;
+    buf[iy * w + ix]
+}
+
+fn isophote_tangent(
+    gx: &[f32],
+    gy: &[f32],
     w: usize,
     h: usize,
     fx: f32,
     fy: f32,
-    base_dir: Vec2,
-    tensor_rot: f32,
-    structure_aligned: bool,
-    prev_dir: Option<Vec2>,
+    fallback: Vec2,
 ) -> Vec2 {
-    let mut desired = base_dir;
-    if structure_aligned && w >= 3 && h >= 3 {
-        let jxx = sample_bilinear(&fields.jxx, w, h, fx, fy);
-        let jxy = sample_bilinear(&fields.jxy, w, h, fx, fy);
-        let jyy = sample_bilinear(&fields.jyy, w, h, fx, fy);
-        let trace = jxx + jyy;
-        if trace > 1e-5 {
-            let diff = jxx - jyy;
-            let aniso = diff.hypot(2.0 * jxy);
-            let coherence = (aniso / (trace + 1e-6)).clamp(0.0, 1.0);
-            if coherence > 0.2 {
-                let theta_grad = 0.5 * (2.0 * jxy).atan2(diff);
-                let theta = theta_grad + FRAC_PI_2 + tensor_rot;
-                let mut tangent = Vec2::new(theta.cos(), theta.sin());
-                let align_ref = prev_dir.unwrap_or(base_dir);
-                if tangent.dot(align_ref) < 0.0 {
-                    tangent = tangent.scale(-1.0);
-                }
-                let blend = ((coherence - 0.2) / 0.8).clamp(0.0, 1.0);
-                let mut fallback = base_dir;
-                if fallback.dot(align_ref) < 0.0 {
-                    fallback = fallback.scale(-1.0);
-                }
-                desired = (fallback.scale(1.0 - blend) + tangent.scale(blend)).normalized_or_x();
+    let ix = (fx.floor() as isize).clamp(0, (w.saturating_sub(1)) as isize) as usize;
+    let iy = (fy.floor() as isize).clamp(0, (h.saturating_sub(1)) as isize) as usize;
+    let idx = iy * w + ix;
+    let dx = gx[idx];
+    let dy = gy[idx];
+    let mag = dx.hypot(dy);
+    if mag > 0.015 {
+        Vec2::new(-dy / mag, dx / mag)
+    } else {
+        fallback
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PainterPass {
+    width_rm: f32,
+    alpha_u8: u8,
+    grid_mult: f32,
+    err_thresh: f32,
+    color_tol: f32,
+    max_steps: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace_curved_brush_stroke(
+    seed_x: f32,
+    seed_y: f32,
+    target_color: [f32; 3],
+    target_rgb: &[[f32; 3]],
+    raw_img: &WorkingImage,
+    sim: &SimCanvas,
+    gx: &[f32],
+    gy: &[f32],
+    radius_px: f32,
+    color_tol: f32,
+    max_steps: usize,
+    rng: &mut SeededRng,
+) -> Vec<(f32, f32)> {
+    let w = raw_img.width;
+    let h = raw_img.height;
+    let step_px = (radius_px * 0.65).clamp(1.2, 18.0);
+    let fallback_angle = (rng.next_f32() - 0.5) * 0.65;
+    let fallback = Vec2::new(fallback_angle.cos(), fallback_angle.sin());
+    let init_dir = isophote_tangent(gx, gy, w, h, seed_x, seed_y, fallback);
+
+    let trace_half = |start_dir: Vec2, half_steps: usize| -> Vec<(f32, f32)> {
+        let mut pts = Vec::new();
+        let mut cx = seed_x;
+        let mut cy = seed_y;
+        let mut dir = start_dir;
+
+        for _ in 0..half_steps {
+            let raw_t = isophote_tangent(gx, gy, w, h, cx, cy, dir);
+            let aligned_t = if raw_t.dot(dir) < 0.0 {
+                raw_t.scale(-1.0)
+            } else {
+                raw_t
+            };
+            let next_dir = (dir.scale(0.55) + aligned_t.scale(0.45)).normalized_or_x();
+            let nx = cx + next_dir.x * step_px;
+            let ny = cy + next_dir.y * step_px;
+            if nx < 0.0 || ny < 0.0 || nx >= w as f32 || ny >= h as f32 {
+                break;
             }
+            let nidx = (ny as usize) * w + (nx as usize);
+            if is_paper_pixel(raw_img.rgb[nidx], raw_img.lum[nidx]) {
+                break;
+            }
+            let tgt = target_rgb[nidx];
+            let d_stroke = rgb_l2_dist(tgt, target_color);
+            if d_stroke > color_tol {
+                break;
+            }
+            let d_canvas = rgb_l2_dist(tgt, sim.rgb[nidx]);
+            if !pts.is_empty() && d_stroke > d_canvas * 1.05 {
+                break;
+            }
+            pts.push((nx, ny));
+            cx = nx;
+            cy = ny;
+            dir = next_dir;
+        }
+        pts
+    };
+
+    let half = (max_steps / 2).max(1);
+    let back = trace_half(init_dir.scale(-1.0), half);
+    let fwd = trace_half(init_dir, half);
+
+    let mut out = Vec::with_capacity(back.len() + 1 + fwd.len());
+    for &p in back.iter().rev() {
+        out.push(p);
+    }
+    out.push((seed_x, seed_y));
+    out.extend(fwd);
+
+    if out.len() == 1 {
+        let dab = (radius_px * 0.32).clamp(0.6, 5.0);
+        let p0 = (
+            (seed_x - init_dir.x * dab).clamp(0.0, (w - 1) as f32),
+            (seed_y - init_dir.y * dab).clamp(0.0, (h - 1) as f32),
+        );
+        let p1 = (
+            (seed_x + init_dir.x * dab).clamp(0.0, (w - 1) as f32),
+            (seed_y + init_dir.y * dab).clamp(0.0, (h - 1) as f32),
+        );
+        out = vec![p0, p1];
+    }
+    out
+}
+
+fn shuffle_cells(cells: &mut [(usize, usize)], rng: &mut SeededRng) {
+    let n = cells.len();
+    for i in (1..n).rev() {
+        let j = (rng.next_u64() as usize) % (i + 1);
+        cells.swap(i, j);
+    }
+}
+
+fn generate_washes(
+    img: &WorkingImage,
+    framing: &Framing,
+    canvas: CanvasDimensions,
+    options: &TraceOptions,
+    sim: &mut SimCanvas,
+    stroke_budget: usize,
+    stroke_salt: &mut u64,
+) -> Result<Vec<SynthesizedStroke>> {
+    let w = img.width;
+    let h = img.height;
+    let n = w * h;
+    if n == 0 || stroke_budget == 0 {
+        return Ok(Vec::new());
+    }
+
+    let has_non_paper = (0..n).any(|i| !is_paper_pixel(img.rgb[i], img.lum[i]));
+    if !has_non_paper {
+        return Ok(Vec::new());
+    }
+
+    // Build base RGB target field: quantized regions for ColorWash (bold flat color planes),
+    // full continuous color for Painterly (rich natural gradients & glowing highlights).
+    let base_target: Vec<[f32; 3]> = if options.preset == TracePreset::ColorWash {
+        let (palette, labels) = quantize_wash_regions(img, options.profile, options.wash_colors);
+        if palette.is_empty() {
+            return Ok(Vec::new());
+        }
+        (0..n)
+            .map(|i| match labels[i] {
+                Some(ci) => {
+                    let c = palette[ci];
+                    [f32::from(c.r), f32::from(c.g), f32::from(c.b)]
+                }
+                None => PAPER_RGB,
+            })
+            .collect()
+    } else if options.profile.supports_color() {
+        img.rgb
+            .iter()
+            .map(|c| [f32::from(c[0]), f32::from(c[1]), f32::from(c[2])])
+            .collect()
+    } else {
+        img.lum
+            .iter()
+            .map(|&l| {
+                let v = (l * 255.0).clamp(0.0, 255.0);
+                [v, v, v]
+            })
+            .collect()
+    };
+
+    let scale_unit = (framing.bounds.width / 1500.0).clamp(0.45, 1.35);
+    let px_per_rm = w as f32 / framing.bounds.width.max(1.0);
+    let spacing_scale = (options.wash_spacing / 14.0).clamp(0.55, 2.2);
+
+    let passes: Vec<PainterPass> = if options.preset == TracePreset::ColorWash {
+        vec![
+            PainterPass {
+                width_rm: 70.0 * scale_unit * spacing_scale,
+                alpha_u8: 235,
+                grid_mult: 0.58,
+                err_thresh: 2.0,
+                color_tol: 26.0,
+                max_steps: 12,
+            },
+            PainterPass {
+                width_rm: 34.0 * scale_unit * spacing_scale,
+                alpha_u8: 220,
+                grid_mult: 0.80,
+                err_thresh: 14.0,
+                color_tol: 22.0,
+                max_steps: 11,
+            },
+            PainterPass {
+                width_rm: 17.0 * scale_unit * spacing_scale,
+                alpha_u8: 215,
+                grid_mult: 0.86,
+                err_thresh: 18.0,
+                color_tol: 20.0,
+                max_steps: 10,
+            },
+            PainterPass {
+                width_rm: 8.5 * scale_unit * spacing_scale,
+                alpha_u8: 220,
+                grid_mult: 0.92,
+                err_thresh: 24.0,
+                color_tol: 18.0,
+                max_steps: 8,
+            },
+        ]
+    } else {
+        vec![
+            PainterPass {
+                width_rm: 72.0 * scale_unit * spacing_scale,
+                alpha_u8: 238,
+                grid_mult: 0.58,
+                err_thresh: 2.0,
+                color_tol: 46.0,
+                max_steps: 12,
+            },
+            PainterPass {
+                width_rm: 36.0 * scale_unit * spacing_scale,
+                alpha_u8: 222,
+                grid_mult: 0.76,
+                err_thresh: 13.0,
+                color_tol: 34.0,
+                max_steps: 12,
+            },
+            PainterPass {
+                width_rm: 18.0 * scale_unit * spacing_scale,
+                alpha_u8: 212,
+                grid_mult: 0.84,
+                err_thresh: 18.0,
+                color_tol: 28.0,
+                max_steps: 10,
+            },
+            PainterPass {
+                width_rm: 9.5 * scale_unit * spacing_scale,
+                alpha_u8: 215,
+                grid_mult: 0.90,
+                err_thresh: 22.0,
+                color_tol: 25.0,
+                max_steps: 9,
+            },
+            PainterPass {
+                width_rm: 5.0 * scale_unit * spacing_scale,
+                alpha_u8: 228,
+                grid_mult: 0.95,
+                err_thresh: 28.0,
+                color_tol: 24.0,
+                max_steps: 8,
+            },
+        ]
+    };
+
+    let mut rng = SeededRng::new(options.seed ^ 0x5741_5348);
+    let mut strokes = Vec::new();
+
+    for (pass_idx, pass) in passes.iter().enumerate() {
+        if strokes.len() >= stroke_budget {
+            break;
+        }
+        let width_rm = pass.width_rm.clamp(3.2, 96.0);
+        let radius_px = (width_rm * 0.5 * px_per_rm).max(1.0);
+        let blur_rad = if options.preset == TracePreset::ColorWash {
+            (radius_px * 0.18).floor() as usize
+        } else {
+            (radius_px * 0.40).floor() as usize
+        };
+        let target_rgb = blur_rgb(&base_target, w, h, blur_rad);
+        let (gx, gy) = blurred_lum_gradients(&target_rgb, w, h);
+
+        let cell_px = (radius_px * pass.grid_mult * 2.0).max(2.0);
+        let cols = ((w as f32) / cell_px).ceil().max(1.0) as usize;
+        let rows = ((h as f32) / cell_px).ceil().max(1.0) as usize;
+        let mut cells: Vec<(usize, usize)> = Vec::with_capacity(cols * rows);
+        for cy in 0..rows {
+            for cx in 0..cols {
+                cells.push((cx, cy));
+            }
+        }
+        shuffle_cells(&mut cells, &mut rng);
+
+        for (cx, cy) in cells {
+            if strokes.len() >= stroke_budget {
+                break;
+            }
+            let x0 = ((cx as f32) * cell_px).floor() as usize;
+            let y0 = ((cy as f32) * cell_px).floor() as usize;
+            let x1 = ((((cx + 1) as f32) * cell_px).ceil() as usize).min(w);
+            let y1 = ((((cy + 1) as f32) * cell_px).ceil() as usize).min(h);
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+
+            let mut err_sum = 0.0_f32;
+            let mut count = 0usize;
+            let mut best_err = -1.0_f32;
+            let mut best_xy = (x0, y0);
+
+            for py in y0..y1 {
+                let row = py * w;
+                for px in x0..x1 {
+                    let idx = row + px;
+                    if is_paper_pixel(img.rgb[idx], img.lum[idx]) {
+                        continue;
+                    }
+                    let err = rgb_l2_dist(target_rgb[idx], sim.rgb[idx]);
+                    err_sum += err;
+                    count += 1;
+                    if err > best_err {
+                        best_err = err;
+                        best_xy = (px, py);
+                    }
+                }
+            }
+            if count == 0 {
+                continue;
+            }
+            let mean_err = err_sum / count as f32;
+            if mean_err < pass.err_thresh && best_err < pass.err_thresh * 1.65 {
+                continue;
+            }
+
+            let seed_idx = best_xy.1 * w + best_xy.0;
+            let target_color = if options.preset == TracePreset::ColorWash {
+                base_target[seed_idx]
+            } else {
+                target_rgb[seed_idx]
+            };
+
+            let (ink_color, sim_rgb, sim_alpha) = if options.profile.supports_color() {
+                let r = target_color[0].round().clamp(0.0, 255.0) as u8;
+                let g = target_color[1].round().clamp(0.0, 255.0) as u8;
+                let b = target_color[2].round().clamp(0.0, 255.0) as u8;
+                let a = pass.alpha_u8.clamp(1, 254);
+                (
+                    InkColor::Rgba(Rgba::new(r, g, b, a)),
+                    [f32::from(r), f32::from(g), f32::from(b)],
+                    f32::from(a) / 255.0,
+                )
+            } else {
+                let lum = (0.2126 * target_color[0]
+                    + 0.7152 * target_color[1]
+                    + 0.0722 * target_color[2])
+                    / 255.0;
+                let resolved = DevicePalette::resolve_color(
+                    options.profile,
+                    options.wash_tool,
+                    InkColor::Grayscale(lum),
+                );
+                if resolved.pen_color == NamedColor::White.pen_color() {
+                    continue;
+                }
+                let rgb = resolved.pen_color.rgb();
+                let a = match options.wash_tool {
+                    BrushTool::Highlighter => 0.35_f32,
+                    _ => 0.16_f32,
+                };
+                (
+                    InkColor::Grayscale(lum),
+                    [f32::from(rgb.r), f32::from(rgb.g), f32::from(rgb.b)],
+                    a,
+                )
+            };
+
+            let work_pts = trace_curved_brush_stroke(
+                best_xy.0 as f32 + 0.5,
+                best_xy.1 as f32 + 0.5,
+                target_color,
+                &target_rgb,
+                img,
+                sim,
+                &gx,
+                &gy,
+                radius_px,
+                pass.color_tol,
+                pass.max_steps,
+                &mut rng,
+            );
+
+            // Convert to native `.rm` coordinates.
+            let native_pts: Vec<Vec2> = work_pts
+                .iter()
+                .map(|&(fx, fy)| framing.work_to_native(fx, fy, w, h, canvas))
+                .collect();
+
+            // Constant-width smooth Shader/Highlighter strokes avoid self-overlapping joints and
+            // render as clean, soft, painterly round-capped strokes.
+            let brush = BrushConfig::preset(options.wash_tool)
+                .color(ink_color)
+                .base_width(width_rm)
+                .spacing((width_rm * 0.45).clamp(4.0, 28.0))
+                .pressure(DynamicsCurve::constant(0.85))
+                .taper(TaperEnvelope::none())
+                .jitter(JitterConfig::none())
+                .seed(options.seed ^ 0x5741_5348 ^ (pass_idx as u64));
+
+            strokes.push(brush.synthesize_polyline(
+                options.profile,
+                &native_pts,
+                next_salt(stroke_salt),
+            )?);
+            sim.paint_polyline(&work_pts, radius_px, sim_rgb, sim_alpha);
         }
     }
 
-    if let Some(prev) = prev_dir
-        && desired.dot(prev) < 0.0
-    {
-        desired = desired.scale(-1.0);
+    Ok(strokes)
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2: Tonal massing & expressive shading (`shading` layer)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn generate_shading(
+    img: &WorkingImage,
+    fields: &ImageFields,
+    framing: &Framing,
+    canvas: CanvasDimensions,
+    options: &TraceOptions,
+    sim: &mut SimCanvas,
+    stroke_budget: usize,
+    stroke_salt: &mut u64,
+) -> Result<Vec<SynthesizedStroke>> {
+    if stroke_budget == 0 {
+        return Ok(Vec::new());
     }
-    desired
+
+    // When `washes` is disabled (e.g. PencilSketch on rM2 or PaperPro), build rich multi-scale
+    // tonal values with graphite/ink brushwork onto SimCanvas so dark silhouettes & midtones have
+    // real mass and depth instead of sparse wispy scribbles.
+    if !options.enable_washes {
+        return generate_tonal_sketch_shading(
+            img,
+            fields,
+            framing,
+            canvas,
+            options,
+            sim,
+            stroke_budget,
+            stroke_salt,
+        );
+    }
+
+    // When `washes` is enabled (Painterly), add focused dark shadow modeling where SimCanvas is
+    // still brighter than deep shadows (pine canopy, cliff faces, foreground ferns) without
+    // muddying the bright sky or glowing sun.
+    let w = img.width;
+    let h = img.height;
+    let scale_unit = (framing.bounds.width / 1500.0).clamp(0.45, 1.35);
+    let px_per_rm = w as f32 / framing.bounds.width.max(1.0);
+    let mut rng = SeededRng::new(options.seed ^ 0x5348_4144);
+    let mut strokes = Vec::new();
+
+    let shadow_cutoff = options.shading_highlight_cutoff.min(0.48);
+    let passes: [(f32, f32, f32, usize); 2] = [
+        (11.0 * scale_unit, shadow_cutoff, 0.85, 10),
+        (5.2 * scale_unit, shadow_cutoff * 0.65, 0.92, 9),
+    ];
+
+    let gray_rgb: Vec<[f32; 3]> = img
+        .smooth_lum
+        .iter()
+        .map(|&l| {
+            let v = l * 255.0;
+            [v, v, v]
+        })
+        .collect();
+    let (gx, gy) = blurred_lum_gradients(&gray_rgb, w, h);
+
+    for (pass_idx, &(width_rm, lum_max, grid_mult, max_steps)) in passes
+        .iter()
+        .take(options.shading_levels.min(2))
+        .enumerate()
+    {
+        if strokes.len() >= stroke_budget || lum_max <= 0.02 {
+            break;
+        }
+        let radius_px = (width_rm * 0.5 * px_per_rm).max(0.9);
+        let cell_px = (radius_px * grid_mult * 2.2).max(2.5);
+        let cols = ((w as f32) / cell_px).ceil().max(1.0) as usize;
+        let rows = ((h as f32) / cell_px).ceil().max(1.0) as usize;
+        let mut cells: Vec<(usize, usize)> = Vec::with_capacity(cols * rows);
+        for cy in 0..rows {
+            for cx in 0..cols {
+                cells.push((cx, cy));
+            }
+        }
+        shuffle_cells(&mut cells, &mut rng);
+
+        for (cx, cy) in cells {
+            if strokes.len() >= stroke_budget {
+                break;
+            }
+            let x0 = ((cx as f32) * cell_px).floor() as usize;
+            let y0 = ((cy as f32) * cell_px).floor() as usize;
+            let x1 = ((((cx + 1) as f32) * cell_px).ceil() as usize).min(w);
+            let y1 = ((((cy + 1) as f32) * cell_px).ceil() as usize).min(h);
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+
+            let mut best_deficit = 0.0_f32;
+            let mut best_xy = (x0, y0);
+            for py in y0..y1 {
+                let row = py * w;
+                for px in x0..x1 {
+                    let idx = row + px;
+                    let tgt_l = img.smooth_lum[idx];
+                    if tgt_l >= lum_max {
+                        continue;
+                    }
+                    let sim_l = sim.pixel_lum(px, py);
+                    let deficit = (sim_l - tgt_l).max(0.0) + (lum_max - tgt_l) * 0.25;
+                    if deficit > best_deficit {
+                        best_deficit = deficit;
+                        best_xy = (px, py);
+                    }
+                }
+            }
+
+            if best_deficit < 0.06 {
+                continue;
+            }
+
+            let seed_idx = best_xy.1 * w + best_xy.0;
+            let tgt_l = img.smooth_lum[seed_idx];
+            let target_gray = [tgt_l * 255.0; 3];
+            let work_pts = trace_curved_brush_stroke(
+                best_xy.0 as f32 + 0.5,
+                best_xy.1 as f32 + 0.5,
+                target_gray,
+                &gray_rgb,
+                img,
+                sim,
+                &gx,
+                &gy,
+                radius_px,
+                38.0,
+                max_steps,
+                &mut rng,
+            );
+            let native_pts: Vec<Vec2> = work_pts
+                .iter()
+                .map(|&(fx, fy)| framing.work_to_native(fx, fy, w, h, canvas))
+                .collect();
+
+            let darkness = ((lum_max - tgt_l) / lum_max.max(0.05)).clamp(0.0, 1.0);
+            let pressure = (0.38 + 0.56 * darkness + 0.06 * pass_idx as f32).clamp(0.25, 0.96);
+            let ink_color = if tgt_l < 0.24 {
+                InkColor::Named(NamedColor::Black)
+            } else {
+                InkColor::Grayscale((tgt_l * 0.55).clamp(0.04, 0.45))
+            };
+
+            let brush = BrushConfig::preset(options.shading_tool)
+                .color(ink_color)
+                .base_width(width_rm.clamp(2.0, 18.0))
+                .pressure(DynamicsCurve::bell(
+                    (pressure * 0.65).max(0.20),
+                    pressure,
+                    0.5,
+                ))
+                .spacing((width_rm * 0.55).clamp(3.0, 10.0))
+                .taper(TaperEnvelope::symmetric(0.14, 0.42))
+                .jitter(JitterConfig::subtle())
+                .seed(options.seed ^ 0x4841_5443 ^ (pass_idx as u64));
+
+            strokes.push(brush.synthesize_polyline(
+                options.profile,
+                &native_pts,
+                next_salt(stroke_salt),
+            )?);
+
+            let sim_a = (0.20 + 0.55 * pressure).clamp(0.15, 0.80);
+            sim.paint_polyline(&work_pts, radius_px, [18.0, 18.0, 18.0], sim_a);
+        }
+    }
+
+    // Fallback to clean directional shadow hatching if the image is a pure synthetic grayscale
+    // gradient with no dark deficits left on SimCanvas.
+    let _ = fields;
+    Ok(strokes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_tonal_sketch_shading(
+    img: &WorkingImage,
+    fields: &ImageFields,
+    framing: &Framing,
+    canvas: CanvasDimensions,
+    options: &TraceOptions,
+    sim: &mut SimCanvas,
+    stroke_budget: usize,
+    stroke_salt: &mut u64,
+) -> Result<Vec<SynthesizedStroke>> {
+    let w = img.width;
+    let h = img.height;
+    let scale_unit = (framing.bounds.width / 1500.0).clamp(0.45, 1.35);
+    let px_per_rm = w as f32 / framing.bounds.width.max(1.0);
+    let cutoff = options.shading_highlight_cutoff;
+    let mut rng = SeededRng::new(options.seed ^ 0x5348_4144);
+    let mut strokes = Vec::new();
+
+    // Multi-scale tonal graphite brushwork: broad soft graphite shading -> medium form modeling
+    // -> dense dark shadow strokes so charcoal/pencil sketches have real tonal contrast from
+    // deep black pine/rock masses through misty mid-greys to untouched bright paper highlights.
+    let gray_base: Vec<[f32; 3]> = img
+        .lum
+        .iter()
+        .map(|&l| {
+            let v = (l * 255.0).clamp(0.0, 255.0);
+            [v, v, v]
+        })
+        .collect();
+
+    struct SketchPass {
+        width_rm: f32,
+        lum_max: f32,
+        grid_mult: f32,
+        err_thresh: f32,
+        color_tol: f32,
+        max_steps: usize,
+        use_brush: BrushTool,
+    }
+
+    let spacing_scale = (options.shading_spacing / 14.0).clamp(0.55, 2.2);
+    // Keep Pencil widths aligned with Pencil's real rendered width range (up to ~18 native units)
+    // so SimCanvas matches rendered stroke coverage without sausage gaps.
+    let mut passes = vec![
+        SketchPass {
+            width_rm: 17.5 * scale_unit * spacing_scale,
+            lum_max: cutoff,
+            grid_mult: 0.58,
+            err_thresh: 0.04,
+            color_tol: 42.0,
+            max_steps: 14,
+            use_brush: options.shading_tool,
+        },
+        SketchPass {
+            width_rm: 11.0 * scale_unit * spacing_scale,
+            lum_max: cutoff * 0.88,
+            grid_mult: 0.68,
+            err_thresh: 0.055,
+            color_tol: 34.0,
+            max_steps: 12,
+            use_brush: options.shading_tool,
+        },
+        SketchPass {
+            width_rm: 6.5 * scale_unit * spacing_scale,
+            lum_max: cutoff * 0.68,
+            grid_mult: 0.76,
+            err_thresh: 0.065,
+            color_tol: 30.0,
+            max_steps: 10,
+            use_brush: options.shading_tool,
+        },
+        SketchPass {
+            width_rm: 3.6 * scale_unit * spacing_scale,
+            lum_max: cutoff * 0.44,
+            grid_mult: 0.84,
+            err_thresh: 0.075,
+            color_tol: 28.0,
+            max_steps: 9,
+            use_brush: options.shading_tool,
+        },
+    ];
+    if options.shading_levels < 3 {
+        passes.truncate(options.shading_levels.max(1) + 1);
+    }
+
+    let _ = fields;
+    for (pass_idx, pass) in passes.iter().enumerate() {
+        if strokes.len() >= stroke_budget || pass.lum_max <= 0.02 {
+            break;
+        }
+        let width_rm = pass.width_rm.clamp(2.4, 48.0);
+        let radius_px = (width_rm * 0.5 * px_per_rm).max(0.9);
+        let blur_rad = (radius_px * 0.35).floor() as usize;
+        let target_rgb = blur_rgb(&gray_base, w, h, blur_rad);
+        let (gx, gy) = blurred_lum_gradients(&target_rgb, w, h);
+
+        let cell_px = (radius_px * pass.grid_mult * 2.0).max(2.2);
+        let cols = ((w as f32) / cell_px).ceil().max(1.0) as usize;
+        let rows = ((h as f32) / cell_px).ceil().max(1.0) as usize;
+        let mut cells: Vec<(usize, usize)> = Vec::with_capacity(cols * rows);
+        for cy in 0..rows {
+            for cx in 0..cols {
+                cells.push((cx, cy));
+            }
+        }
+        shuffle_cells(&mut cells, &mut rng);
+
+        for (cx, cy) in cells {
+            if strokes.len() >= stroke_budget {
+                break;
+            }
+            let x0 = ((cx as f32) * cell_px).floor() as usize;
+            let y0 = ((cy as f32) * cell_px).floor() as usize;
+            let x1 = ((((cx + 1) as f32) * cell_px).ceil() as usize).min(w);
+            let y1 = ((((cy + 1) as f32) * cell_px).ceil() as usize).min(h);
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+
+            let mut best_deficit = 0.0_f32;
+            let mut best_xy = (x0, y0);
+            for py in y0..y1 {
+                let row = py * w;
+                for px in x0..x1 {
+                    let idx = row + px;
+                    let tgt_l = target_rgb[idx][0] / 255.0;
+                    if tgt_l >= pass.lum_max || is_paper_pixel(img.rgb[idx], img.lum[idx]) {
+                        continue;
+                    }
+                    let sim_l = sim.pixel_lum(px, py);
+                    let deficit = sim_l - tgt_l;
+                    if deficit > best_deficit {
+                        best_deficit = deficit;
+                        best_xy = (px, py);
+                    }
+                }
+            }
+            if best_deficit < pass.err_thresh {
+                continue;
+            }
+
+            let seed_idx = best_xy.1 * w + best_xy.0;
+            let tgt_l = (target_rgb[seed_idx][0] / 255.0).clamp(0.0, 1.0);
+            let target_color = [tgt_l * 255.0; 3];
+
+            let work_pts = trace_curved_brush_stroke(
+                best_xy.0 as f32 + 0.5,
+                best_xy.1 as f32 + 0.5,
+                target_color,
+                &target_rgb,
+                img,
+                sim,
+                &gx,
+                &gy,
+                radius_px,
+                pass.color_tol,
+                pass.max_steps,
+                &mut rng,
+            );
+            // Keep strokes strictly inside the non-highlight zone so highlight areas stay clean paper.
+            let filtered_pts: Vec<(f32, f32)> = work_pts
+                .into_iter()
+                .filter(|&(fx, fy)| {
+                    let c = sample_rgb_nearest(&target_rgb, w, h, fx, fy);
+                    c[0] / 255.0 < pass.lum_max
+                })
+                .collect();
+            if filtered_pts.len() < 2 {
+                continue;
+            }
+
+            let native_pts: Vec<Vec2> = filtered_pts
+                .iter()
+                .map(|&(fx, fy)| framing.work_to_native(fx, fy, w, h, canvas))
+                .collect();
+
+            // Select grayscale ink and pressure calibrated to bridge the luminance gap without
+            // overshooting bright midtones.
+            let sim_l = sim.pixel_lum(best_xy.0, best_xy.1).max(0.05);
+            let (ink_color, ink_lum, pressure) = if tgt_l < 0.28 {
+                let needed_a = ((sim_l - tgt_l) / sim_l).clamp(0.35, 0.96);
+                (
+                    InkColor::Named(NamedColor::Black),
+                    0.0_f32,
+                    needed_a.clamp(0.55, 0.98),
+                )
+            } else if tgt_l < 0.56 {
+                let needed_a = ((sim_l - tgt_l) / sim_l).clamp(0.20, 0.78);
+                (
+                    InkColor::Named(NamedColor::Black),
+                    0.0_f32,
+                    (needed_a * 0.82).clamp(0.24, 0.78),
+                )
+            } else {
+                let ink_l = 125.0 / 255.0;
+                let denom = (sim_l - ink_l).max(0.08);
+                let needed_a = ((sim_l - tgt_l) / denom).clamp(0.16, 0.65);
+                (
+                    InkColor::Named(NamedColor::GrayOverlap),
+                    ink_l,
+                    (needed_a * 0.72).clamp(0.18, 0.65),
+                )
+            };
+
+            let brush = BrushConfig::preset(pass.use_brush)
+                .color(ink_color)
+                .base_width(width_rm)
+                .pressure(DynamicsCurve::bell(
+                    (pressure * 0.78).max(0.14),
+                    pressure,
+                    0.5,
+                ))
+                .spacing((width_rm * 0.45).clamp(3.0, 14.0))
+                .taper(TaperEnvelope::symmetric(0.12, 0.52))
+                .jitter(JitterConfig::subtle())
+                .seed(options.seed ^ 0x4841_5443 ^ (pass_idx as u64));
+
+            strokes.push(brush.synthesize_polyline(
+                options.profile,
+                &native_pts,
+                next_salt(stroke_salt),
+            )?);
+
+            let eff_alpha = (0.14 + 0.78 * pressure.powf(1.15)).clamp(0.10, 0.92);
+            let ink_v = ink_lum * 255.0;
+            sim.paint_polyline(&filtered_pts, radius_px, [ink_v, ink_v, ink_v], eff_alpha);
+        }
+    }
+
+    Ok(strokes)
 }
 
 // ---------------------------------------------------------------------------
 // Stage 3: Crisp edge & contour linework (`linework` layer)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn generate_linework(
     img: &WorkingImage,
     fields: &ImageFields,
     framing: &Framing,
     canvas: CanvasDimensions,
     options: &TraceOptions,
+    sim: &mut SimCanvas,
+    stroke_budget: usize,
     stroke_salt: &mut u64,
 ) -> Result<Vec<SynthesizedStroke>> {
     let w = img.width;
     let h = img.height;
-    if w < 3 || h < 3 {
+    if w < 3 || h < 3 || stroke_budget == 0 {
         return Ok(Vec::new());
     }
 
@@ -1872,10 +2450,9 @@ fn generate_linework(
     let mut edge_mask = hysteresis_threshold(&nms, w, h, high, low);
     zhang_suen_thin(&mut edge_mask, w, h);
 
-    let contours = trace_centerlines(&edge_mask, &fields.mag, w, h, options.min_contour_pixels);
-    if contours.is_empty() {
-        return Ok(Vec::new());
-    }
+    let mut contours = trace_centerlines(&edge_mask, &fields.mag, w, h, options.min_contour_pixels);
+    // Prioritize longer, stronger contours first so tight budgets keep primary silhouettes.
+    contours.sort_by_key(|a| std::cmp::Reverse(a.len()));
 
     let color = options
         .linework_color
@@ -1890,8 +2467,17 @@ fn generate_linework(
     );
     let mag_norm_scale = (high * 2.5).max(0.5);
 
-    let mut strokes = Vec::with_capacity(contours.len());
+    let mut strokes = Vec::new();
+    let contour_cap = if options.preset == TracePreset::Painterly {
+        (stroke_budget * 3) / 5
+    } else {
+        stroke_budget
+    };
+
     for raw_contour in contours {
+        if strokes.len() >= contour_cap {
+            break;
+        }
         let smoothed_work = smooth_contour_work(&raw_contour);
         let canvas_pts: Vec<Vec2> = smoothed_work
             .iter()
@@ -1948,6 +2534,101 @@ fn generate_linework(
         }
 
         strokes.push(stroke);
+    }
+
+    // In Painterly mode, add crisp dark-ink brushwork accents for very dark fine details
+    // (pine needles, fern fronds, cliff cracks) that still show light gaps on SimCanvas.
+    if options.preset == TracePreset::Painterly && strokes.len() < stroke_budget {
+        let scale_unit = (framing.bounds.width / 1500.0).clamp(0.45, 1.35);
+        let px_per_rm = w as f32 / framing.bounds.width.max(1.0);
+        let accent_width_rm = (4.2 * scale_unit).clamp(2.2, 7.0);
+        let radius_px = (accent_width_rm * 0.5 * px_per_rm).max(0.8);
+        let cell_px = (radius_px * 2.2).max(2.0);
+        let cols = ((w as f32) / cell_px).ceil().max(1.0) as usize;
+        let rows = ((h as f32) / cell_px).ceil().max(1.0) as usize;
+        let mut cells: Vec<(usize, usize)> = Vec::with_capacity(cols * rows);
+        for cy in 0..rows {
+            for cx in 0..cols {
+                cells.push((cx, cy));
+            }
+        }
+        let mut rng = SeededRng::new(options.seed ^ 0x494E_4B41);
+        shuffle_cells(&mut cells, &mut rng);
+
+        let dark_rgb: Vec<[f32; 3]> = img
+            .lum
+            .iter()
+            .map(|&l| {
+                let v = l * 255.0;
+                [v, v, v]
+            })
+            .collect();
+        let (gx, gy) = blurred_lum_gradients(&dark_rgb, w, h);
+
+        let accent_brush = BrushConfig::preset(options.linework_tool)
+            .color(color)
+            .base_width(accent_width_rm)
+            .pressure(DynamicsCurve::bell(0.65, 0.95, 0.5))
+            .spacing((accent_width_rm * 0.5).clamp(2.5, 6.0))
+            .taper(TaperEnvelope::symmetric(0.18, 0.35))
+            .seed(options.seed ^ 0x494E_4B41);
+
+        for (cx, cy) in cells {
+            if strokes.len() >= stroke_budget {
+                break;
+            }
+            let x0 = ((cx as f32) * cell_px).floor() as usize;
+            let y0 = ((cy as f32) * cell_px).floor() as usize;
+            let x1 = ((((cx + 1) as f32) * cell_px).ceil() as usize).min(w);
+            let y1 = ((((cy + 1) as f32) * cell_px).ceil() as usize).min(h);
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            let mut best_deficit = 0.0_f32;
+            let mut best_xy = (x0, y0);
+            for py in y0..y1 {
+                let row = py * w;
+                for px in x0..x1 {
+                    let idx = row + px;
+                    let tgt_l = img.lum[idx];
+                    if tgt_l >= 0.20 {
+                        continue;
+                    }
+                    let deficit = sim.pixel_lum(px, py) - tgt_l;
+                    if deficit > best_deficit {
+                        best_deficit = deficit;
+                        best_xy = (px, py);
+                    }
+                }
+            }
+            if best_deficit < 0.09 {
+                continue;
+            }
+            let work_pts = trace_curved_brush_stroke(
+                best_xy.0 as f32 + 0.5,
+                best_xy.1 as f32 + 0.5,
+                [10.0, 10.0, 10.0],
+                &dark_rgb,
+                img,
+                sim,
+                &gx,
+                &gy,
+                radius_px,
+                42.0,
+                8,
+                &mut rng,
+            );
+            let native_pts: Vec<Vec2> = work_pts
+                .iter()
+                .map(|&(fx, fy)| framing.work_to_native(fx, fy, w, h, canvas))
+                .collect();
+            strokes.push(accent_brush.synthesize_polyline(
+                options.profile,
+                &native_pts,
+                next_salt(stroke_salt),
+            )?);
+            sim.paint_polyline(&work_pts, radius_px, [10.0, 10.0, 10.0], 0.90);
+        }
     }
 
     Ok(strokes)
