@@ -418,7 +418,10 @@ impl JitterConfig {
 }
 
 /// Complete brush synthesis configuration.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+///
+/// Deserializing from JSON requires `tool` and fills any omitted parameters from
+/// [`BrushConfig::preset`] (or [`BrushConfig::with_tier`] when `tier` is supplied).
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct BrushConfig {
     pub tool: BrushTool,
     pub color: InkColor,
@@ -433,6 +436,82 @@ pub struct BrushConfig {
     pub taper: TaperEnvelope,
     pub jitter: JitterConfig,
     pub seed: u64,
+}
+
+#[derive(Deserialize)]
+struct BrushConfigInput {
+    tool: BrushTool,
+    #[serde(default)]
+    tier: Option<ThicknessTier>,
+    #[serde(default)]
+    color: Option<InkColor>,
+    #[serde(default)]
+    base_width: Option<f32>,
+    #[serde(default)]
+    thickness_scale: Option<f64>,
+    #[serde(default)]
+    spacing: Option<f32>,
+    #[serde(default)]
+    pressure: Option<DynamicsCurve>,
+    #[serde(default)]
+    speed: Option<DynamicsCurve>,
+    #[serde(default)]
+    tilt: Option<DynamicsCurve>,
+    #[serde(default)]
+    follow_tangent: Option<bool>,
+    #[serde(default)]
+    taper: Option<TaperEnvelope>,
+    #[serde(default)]
+    jitter: Option<JitterConfig>,
+    #[serde(default)]
+    seed: Option<u64>,
+}
+
+impl<'de> Deserialize<'de> for BrushConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let input = BrushConfigInput::deserialize(deserializer)?;
+        let mut cfg = match input.tier {
+            Some(tier) => Self::with_tier(input.tool, tier),
+            None => Self::preset(input.tool),
+        };
+        if let Some(color) = input.color {
+            cfg.color = color;
+        }
+        if let Some(base_width) = input.base_width {
+            cfg.base_width = base_width;
+        }
+        if let Some(thickness_scale) = input.thickness_scale {
+            cfg.thickness_scale = thickness_scale;
+        }
+        if let Some(spacing) = input.spacing {
+            cfg.spacing = spacing;
+        }
+        if let Some(pressure) = input.pressure {
+            cfg.pressure = pressure;
+        }
+        if let Some(speed) = input.speed {
+            cfg.speed = speed;
+        }
+        if let Some(tilt) = input.tilt {
+            cfg.tilt = tilt;
+        }
+        if let Some(follow_tangent) = input.follow_tangent {
+            cfg.follow_tangent = follow_tangent;
+        }
+        if let Some(taper) = input.taper {
+            cfg.taper = taper;
+        }
+        if let Some(jitter) = input.jitter {
+            cfg.jitter = jitter;
+        }
+        if let Some(seed) = input.seed {
+            cfg.seed = seed;
+        }
+        Ok(cfg)
+    }
 }
 
 impl BrushConfig {

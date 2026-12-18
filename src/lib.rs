@@ -2,10 +2,14 @@
 #![doc = include_str!("../README.md")]
 
 pub mod brush;
+pub mod budget;
+pub mod compose;
 pub mod emitter;
+pub mod fill;
 pub mod geometry;
 mod glyphs;
 pub mod palette;
+pub mod scene;
 pub mod swatch;
 
 pub use brush::{
@@ -13,14 +17,36 @@ pub use brush::{
     ThicknessTier, quantize_direction, quantize_point, quantize_pressure, quantize_speed,
     quantize_width,
 };
+pub use budget::{
+    BYTES_PER_POINT_V2, LAYER_OVERHEAD_BYTES, LayerReport, SCENE_HEADER_OVERHEAD_BYTES,
+    STROKE_OVERHEAD_BYTES, SceneReport, StrokeBudget, apply_stroke_budget,
+    decimate_synthesized_stroke, estimate_layer_bytes, estimate_scene_bytes, estimate_stroke_bytes,
+    simplify_synthesized_stroke,
+};
+pub use compose::{
+    MergeStrategy, extract_layers, extract_layers_from_rm, merge_rm_bytes,
+    merge_rm_bytes_with_strategy, merge_scenes, merge_scenes_with_strategy, patch_rm_layer,
+    patch_scene_layer,
+};
 pub use emitter::{DEFAULT_AUTHOR_UUID, END_MARKER, InkLayer, ROOT_GROUP_ID, SceneBuilder};
+pub use fill::{
+    FillPattern, GradientRamp, generate_contour_hatch, generate_cross_hatch, generate_fill_paths,
+    generate_parallel_hatch, generate_shader_wash, generate_stipple,
+};
 pub use geometry::{
-    CubicBezier, QuadraticBezier, SampledPoint, SeededRng, Vec2, polyline_length,
-    resample_cubic_bezier, resample_polyline, resample_quadratic_bezier,
+    CubicBezier, QuadraticBezier, SampledPoint, SeededRng, Transform2D, Vec2,
+    perpendicular_distance, point_in_polygon, polygon_bounds, polygon_signed_area, polyline_length,
+    resample_cubic_bezier, resample_polyline, resample_quadratic_bezier, sample_arc,
+    sample_catmull_rom, sample_circle, sample_ellipse, sample_rect, simplify_indices_adaptive,
+    simplify_indices_rdp, simplify_polyline_adaptive, simplify_polyline_rdp, validate_polygon,
 };
 pub use palette::{
     DevicePalette, EncodedColor, InkColor, NamedColor, RGBA_EXTENSION_TAG, Rgba,
     decode_rgba_extension, encode_rgba_extension,
+};
+pub use scene::{
+    BrushRef, CompiledScene, CoordinateSpace, FillSpec, InkScene, SceneElement, SceneLayer,
+    SymmetryRepeat,
 };
 pub use swatch::{
     CalibrationSwatch, generate_calibration_swatch, generate_calibration_swatch_bytes,
@@ -40,6 +66,12 @@ pub enum Error {
     /// Caller supplied an invalid canvas, brush, or geometry parameter.
     #[error("invalid parameter: {0}")]
     InvalidParameter(String),
+    /// Scene element referenced a named brush not present in `InkScene::brushes`.
+    #[error("unknown brush reference: {0}")]
+    UnknownBrush(String),
+    /// Requested layer name was not found in the declarative scene.
+    #[error("layer not found: {0}")]
+    LayerNotFound(String),
     /// Raster image decoding or processing failed.
     #[cfg(feature = "raster")]
     #[error("image error: {0}")]
