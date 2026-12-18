@@ -1424,7 +1424,18 @@ impl SimCanvas {
 
     /// Rasterizes a round-capped polyline onto the simulated canvas with single-stroke max
     /// coverage so self-overlapping joints do not double-darken.
-    fn paint_polyline(&mut self, pts: &[(f32, f32)], radius_px: f32, color: [f32; 3], alpha: f32) {
+    ///
+    /// When `multiply` is true, composites with subtractive Multiply blending matching
+    /// reMarkable Paper Pro's `Shader` and `Highlighter` hardware ink model:
+    /// `dst = dst * (1 - a + a * (src / 255))`.
+    fn paint_polyline(
+        &mut self,
+        pts: &[(f32, f32)],
+        radius_px: f32,
+        color: [f32; 3],
+        alpha: f32,
+        multiply: bool,
+    ) {
         if pts.is_empty() || alpha <= 0.0 || self.width == 0 || self.height == 0 {
             return;
         }
@@ -1493,15 +1504,106 @@ impl SimCanvas {
             }
         }
 
-        for &idx in &self.touched {
-            let a = (alpha * self.stamp_cov[idx]).clamp(0.0, 1.0);
-            let inv = 1.0 - a;
-            let dst = &mut self.rgb[idx];
-            dst[0] = dst[0] * inv + color[0] * a;
-            dst[1] = dst[1] * inv + color[1] * a;
-            dst[2] = dst[2] * inv + color[2] * a;
+        if multiply {
+            let sr = color[0] / 255.0;
+            let sg = color[1] / 255.0;
+            let sb = color[2] / 255.0;
+            for &idx in &self.touched {
+                let a = (alpha * self.stamp_cov[idx]).clamp(0.0, 1.0);
+                let inv = 1.0 - a;
+                let dst = &mut self.rgb[idx];
+                dst[0] *= inv + a * sr;
+                dst[1] *= inv + a * sg;
+                dst[2] *= inv + a * sb;
+            }
+        } else {
+            for &idx in &self.touched {
+                let a = (alpha * self.stamp_cov[idx]).clamp(0.0, 1.0);
+                let inv = 1.0 - a;
+                let dst = &mut self.rgb[idx];
+                dst[0] = dst[0] * inv + color[0] * a;
+                dst[1] = dst[1] * inv + color[1] * a;
+                dst[2] = dst[2] * inv + color[2] * a;
+            }
         }
     }
+}
+
+/// Predicts the pixel RGB after applying a subtractive Multiply glaze `(glaze_rgb, alpha)` to `cur`.
+#[inline]
+fn apply_multiply_rgb(cur: [f32; 3], glaze_rgb: [f32; 3], alpha: f32) -> [f32; 3] {
+    let inv = 1.0 - alpha;
+    [
+        cur[0] * (inv + alpha * (glaze_rgb[0] / 255.0)),
+        cur[1] * (inv + alpha * (glaze_rgb[1] / 255.0)),
+        cur[2] * (inv + alpha * (glaze_rgb[2] / 255.0)),
+    ]
+}
+
+/// Solves for the subtractive Multiply glaze `(rgb, alpha_u8)` that moves `cur` toward `target`
+/// by `fraction` (`0.0..=1.0`) without darkening any channel below `target`.
+///
+/// Returns `None` if `cur` is already at or darker than `target` across all channels.
+fn solve_subtractive_glaze(
+    cur: [f32; 3],
+    target: [f32; 3],
+    fraction: f32,
+    max_alpha_u8: u8,
+) -> Option<([u8; 3], u8)> {
+    // Compute exact per-channel reflectance multiplier needed: m_c = target_c / cur_c <= 1.0.
+    let mut m = [1.0_f32; 3];
+    for c in 0..3 {
+        if cur[c] > 1.0 && target[c] < cur[c] {
+            m[c] = (target[c] / cur[c]).clamp(0.0, 1.0);
+        }
+    }
+    let strongest_drop = (1.0 - m[0]).max(1.0 - m[1]).max(1.0 - m[2]);
+    if strongest_drop < 0.03 {
+        return None;
+    }
+
+    // Apply `fraction` of the needed darkening per pass so overlapping brushstrokes build smooth
+    // watercolor glazes without ever overshooting dark.
+    let desired_drop = [
+        (1.0 - m[0]) * fraction,
+        (1.0 - m[1]) * fraction,
+        (1.0 - m[2]) * fraction,
+    ];
+    let max_drop = desired_drop[0].max(desired_drop[1]).max(desired_drop[2]);
+    let max_a = (f32::from(max_alpha_u8) / 255.0).clamp(0.12, 0.96);
+    // Keep alpha cleanly above `max_drop` so every channel's glaze RGB sits in [0, 255],
+    // while keeping alpha bounded so overlapping strokes remain soft and blendable.
+    let a = max_drop.clamp(0.10, max_a);
+    let alpha_u8 = (a * 255.0).round().clamp(24.0, f32::from(max_alpha_u8)) as u8;
+    let eff_a = f32::from(alpha_u8) / 255.0;
+
+    let mut rgb = [255u8; 3];
+    for c in 0..3 {
+        let s = (1.0 - desired_drop[c] / eff_a).clamp(0.0, 1.0);
+        rgb[c] = (s * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    Some((rgb, alpha_u8))
+}
+
+/// Evaluates how much darker `cur` needs to become to reach `target` (only positive darkening
+/// deficits count for subtractive Multiply ink).
+#[inline]
+fn subtractive_deficit(cur: [f32; 3], target: [f32; 3]) -> f32 {
+    let dr = (cur[0] - target[0]).max(0.0);
+    let dg = (cur[1] - target[1]).max(0.0);
+    let db = (cur[2] - target[2]).max(0.0);
+    (0.299 * dr * dr + 0.587 * dg * dg + 0.114 * db * db).sqrt()
+}
+
+/// Gentle Gallery 3 reflective e-ink tone calibration: lifts compressed midtones slightly while
+/// preserving paper whites and letting opaque dark ink carry deep shadows.
+fn calibrate_for_eink(rgb: [u8; 3]) -> [f32; 3] {
+    let lift = |v: u8| -> f32 {
+        let n = (f32::from(v) / 255.0).clamp(0.0, 1.0);
+        // Gamma 0.82 lifts crushed reflective midtones without washing out rich hues.
+        (n.powf(0.82) * 255.0).clamp(0.0, 255.0)
+    };
+    [lift(rgb[0]), lift(rgb[1]), lift(rgb[2])]
 }
 
 fn rgb_l2_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -1620,11 +1722,142 @@ fn isophote_tangent(
 #[derive(Clone, Copy)]
 struct PainterPass {
     width_rm: f32,
-    alpha_u8: u8,
+    glaze_fraction: f32,
+    max_alpha_u8: u8,
     grid_mult: f32,
     err_thresh: f32,
-    color_tol: f32,
+    overshoot_tol: f32,
     max_steps: usize,
+    protect_neighbors: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace_subtractive_glaze_stroke(
+    seed_x: f32,
+    seed_y: f32,
+    glaze_rgb: [f32; 3],
+    eff_alpha: f32,
+    target_rgb: &[[f32; 3]],
+    raw_img: &WorkingImage,
+    sim: &SimCanvas,
+    gx: &[f32],
+    gy: &[f32],
+    radius_px: f32,
+    overshoot_tol: f32,
+    max_steps: usize,
+    rng: &mut SeededRng,
+) -> Vec<(f32, f32)> {
+    let w = raw_img.width;
+    let h = raw_img.height;
+    let step_px = (radius_px * 0.62).clamp(1.2, 16.0);
+    let fallback_angle = (rng.next_f32() - 0.5) * 0.55;
+    let fallback = Vec2::new(fallback_angle.cos(), fallback_angle.sin());
+    let init_dir = isophote_tangent(gx, gy, w, h, seed_x, seed_y, fallback);
+
+    let step_safe = |nx: f32, ny: f32| -> bool {
+        if nx < 0.0 || ny < 0.0 || nx >= w as f32 || ny >= h as f32 {
+            return false;
+        }
+        let nidx = (ny as usize) * w + (nx as usize);
+        if is_paper_pixel(raw_img.rgb[nidx], raw_img.lum[nidx]) {
+            return false;
+        }
+        let tgt = target_rgb[nidx];
+        let cur = sim.rgb[nidx];
+        let after = apply_multiply_rgb(cur, glaze_rgb, eff_alpha);
+        // Never darken any channel significantly past the target reflectance.
+        if after[0] + overshoot_tol < tgt[0]
+            || after[1] + overshoot_tol < tgt[1]
+            || after[2] + overshoot_tol < tgt[2]
+        {
+            return false;
+        }
+        rgb_l2_dist(after, tgt) < rgb_l2_dist(cur, tgt) * 0.98
+    };
+
+    let trace_half = |start_dir: Vec2, half_steps: usize| -> Vec<(f32, f32)> {
+        let mut pts = Vec::new();
+        let mut cx = seed_x;
+        let mut cy = seed_y;
+        let mut dir = start_dir;
+
+        for _ in 0..half_steps {
+            let raw_t = isophote_tangent(gx, gy, w, h, cx, cy, dir);
+            let aligned_t = if raw_t.dot(dir) < 0.0 {
+                raw_t.scale(-1.0)
+            } else {
+                raw_t
+            };
+            let next_dir = (dir.scale(0.55) + aligned_t.scale(0.45)).normalized_or_x();
+            let nx = cx + next_dir.x * step_px;
+            let ny = cy + next_dir.y * step_px;
+            if !step_safe(nx, ny) {
+                break;
+            }
+            pts.push((nx, ny));
+            cx = nx;
+            cy = ny;
+            dir = next_dir;
+        }
+        pts
+    };
+
+    let half = (max_steps / 2).max(1);
+    let back = trace_half(init_dir.scale(-1.0), half);
+    let fwd = trace_half(init_dir, half);
+
+    let mut out = Vec::with_capacity(back.len() + 1 + fwd.len());
+    for &p in back.iter().rev() {
+        out.push(p);
+    }
+    out.push((seed_x, seed_y));
+    out.extend(fwd);
+
+    if out.len() == 1 {
+        let dab = (radius_px * 0.30).clamp(0.6, 4.5);
+        let p0 = (
+            (seed_x - init_dir.x * dab).clamp(0.0, (w - 1) as f32),
+            (seed_y - init_dir.y * dab).clamp(0.0, (h - 1) as f32),
+        );
+        let p1 = (
+            (seed_x + init_dir.x * dab).clamp(0.0, (w - 1) as f32),
+            (seed_y + init_dir.y * dab).clamp(0.0, (h - 1) as f32),
+        );
+        out = vec![p0, p1];
+    }
+    out
+}
+
+/// Checks a small cross of pixels around `(sx, sy)` at offset `probe_r` and returns the
+/// channel-wise brightest target so broad watercolor glazes never spill dark pigment onto an
+/// adjacent bright highlight (e.g. a glowing sun or pale valley mist).
+fn protected_target_rgb(
+    target_rgb: &[[f32; 3]],
+    w: usize,
+    h: usize,
+    sx: usize,
+    sy: usize,
+    probe_r: isize,
+) -> [f32; 3] {
+    let mut safe = target_rgb[sy * w + sx];
+    if probe_r <= 0 {
+        return safe;
+    }
+    let max_x = (w - 1) as isize;
+    let max_y = (h - 1) as isize;
+    let cx = sx as isize;
+    let cy = sy as isize;
+    for (dx, dy) in [(-probe_r, 0), (probe_r, 0), (0, -probe_r), (0, probe_r)] {
+        let nx = (cx + dx).clamp(0, max_x) as usize;
+        let ny = (cy + dy).clamp(0, max_y) as usize;
+        let c = target_rgb[ny * w + nx];
+        // Blend slightly toward the brightest neighbor (75% neighbor, 25% seed) to preserve
+        // clean highlights without starving narrow dark features.
+        safe[0] = safe[0].max(0.75 * c[0] + 0.25 * safe[0]);
+        safe[1] = safe[1].max(0.75 * c[1] + 0.25 * safe[1]);
+        safe[2] = safe[2].max(0.75 * c[2] + 0.25 * safe[2]);
+    }
+    safe
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1744,8 +1977,8 @@ fn generate_washes(
         return Ok(Vec::new());
     }
 
-    // Build base RGB target field: quantized regions for ColorWash (bold flat color planes),
-    // full continuous color for Painterly (rich natural gradients & glowing highlights).
+    // Build e-ink-calibrated target RGB field: quantized regions for ColorWash (bold flat color
+    // planes), continuous lifted color for Painterly (luminous Gallery 3 reflective tones).
     let base_target: Vec<[f32; 3]> = if options.preset == TracePreset::ColorWash {
         let (palette, labels) = quantize_wash_regions(img, options.profile, options.wash_colors);
         if palette.is_empty() {
@@ -1755,16 +1988,17 @@ fn generate_washes(
             .map(|i| match labels[i] {
                 Some(ci) => {
                     let c = palette[ci];
-                    [f32::from(c.r), f32::from(c.g), f32::from(c.b)]
+                    if options.profile.supports_color() {
+                        calibrate_for_eink([c.r, c.g, c.b])
+                    } else {
+                        [f32::from(c.r), f32::from(c.g), f32::from(c.b)]
+                    }
                 }
                 None => PAPER_RGB,
             })
             .collect()
     } else if options.profile.supports_color() {
-        img.rgb
-            .iter()
-            .map(|c| [f32::from(c[0]), f32::from(c[1]), f32::from(c[2])])
-            .collect()
+        img.rgb.iter().map(|&c| calibrate_for_eink(c)).collect()
     } else {
         img.lum
             .iter()
@@ -1779,82 +2013,123 @@ fn generate_washes(
     let px_per_rm = w as f32 / framing.bounds.width.max(1.0);
     let spacing_scale = (options.wash_spacing / 14.0).clamp(0.55, 2.2);
 
+    // Subtractive watercolor glazing schedule (lightest-to-darkest, coarse-to-fine):
+    // Long sweeping low-overlap base glazes + soft translucent refinement glazes eliminate
+    // dark Multiply cap-overlap rings while converging smoothly to exact target reflectance.
     let passes: Vec<PainterPass> = if options.preset == TracePreset::ColorWash {
         vec![
             PainterPass {
-                width_rm: 70.0 * scale_unit * spacing_scale,
-                alpha_u8: 235,
-                grid_mult: 0.58,
-                err_thresh: 2.0,
-                color_tol: 26.0,
-                max_steps: 12,
+                width_rm: 58.0 * scale_unit * spacing_scale,
+                glaze_fraction: 0.52,
+                max_alpha_u8: 92,
+                grid_mult: 0.88,
+                err_thresh: 10.0,
+                overshoot_tol: 12.0,
+                max_steps: 44,
+                protect_neighbors: true,
             },
             PainterPass {
                 width_rm: 34.0 * scale_unit * spacing_scale,
-                alpha_u8: 220,
-                grid_mult: 0.80,
-                err_thresh: 14.0,
-                color_tol: 22.0,
-                max_steps: 11,
-            },
-            PainterPass {
-                width_rm: 17.0 * scale_unit * spacing_scale,
-                alpha_u8: 215,
+                glaze_fraction: 0.56,
+                max_alpha_u8: 102,
                 grid_mult: 0.86,
-                err_thresh: 18.0,
-                color_tol: 20.0,
-                max_steps: 10,
+                err_thresh: 12.0,
+                overshoot_tol: 12.0,
+                max_steps: 32,
+                protect_neighbors: true,
             },
             PainterPass {
-                width_rm: 8.5 * scale_unit * spacing_scale,
-                alpha_u8: 220,
+                width_rm: 20.0 * scale_unit * spacing_scale,
+                glaze_fraction: 0.65,
+                max_alpha_u8: 118,
+                grid_mult: 0.86,
+                err_thresh: 14.0,
+                overshoot_tol: 12.0,
+                max_steps: 24,
+                protect_neighbors: false,
+            },
+            PainterPass {
+                width_rm: 11.0 * scale_unit * spacing_scale,
+                glaze_fraction: 0.74,
+                max_alpha_u8: 138,
+                grid_mult: 0.88,
+                err_thresh: 16.0,
+                overshoot_tol: 14.0,
+                max_steps: 18,
+                protect_neighbors: false,
+            },
+            PainterPass {
+                width_rm: 6.0 * scale_unit * spacing_scale,
+                glaze_fraction: 0.82,
+                max_alpha_u8: 160,
                 grid_mult: 0.92,
-                err_thresh: 24.0,
-                color_tol: 18.0,
-                max_steps: 8,
+                err_thresh: 20.0,
+                overshoot_tol: 16.0,
+                max_steps: 14,
+                protect_neighbors: false,
             },
         ]
     } else {
         vec![
             PainterPass {
-                width_rm: 72.0 * scale_unit * spacing_scale,
-                alpha_u8: 238,
-                grid_mult: 0.58,
-                err_thresh: 2.0,
-                color_tol: 46.0,
-                max_steps: 12,
+                width_rm: 60.0 * scale_unit * spacing_scale,
+                glaze_fraction: 0.48,
+                max_alpha_u8: 88,
+                grid_mult: 0.88,
+                err_thresh: 9.0,
+                overshoot_tol: 10.0,
+                max_steps: 48,
+                protect_neighbors: true,
             },
             PainterPass {
                 width_rm: 36.0 * scale_unit * spacing_scale,
-                alpha_u8: 222,
-                grid_mult: 0.76,
-                err_thresh: 13.0,
-                color_tol: 34.0,
-                max_steps: 12,
-            },
-            PainterPass {
-                width_rm: 18.0 * scale_unit * spacing_scale,
-                alpha_u8: 212,
+                glaze_fraction: 0.54,
+                max_alpha_u8: 98,
                 grid_mult: 0.84,
-                err_thresh: 18.0,
-                color_tol: 28.0,
-                max_steps: 10,
+                err_thresh: 11.0,
+                overshoot_tol: 11.0,
+                max_steps: 36,
+                protect_neighbors: true,
             },
             PainterPass {
-                width_rm: 9.5 * scale_unit * spacing_scale,
-                alpha_u8: 215,
+                width_rm: 22.0 * scale_unit * spacing_scale,
+                glaze_fraction: 0.60,
+                max_alpha_u8: 110,
+                grid_mult: 0.84,
+                err_thresh: 13.0,
+                overshoot_tol: 12.0,
+                max_steps: 28,
+                protect_neighbors: true,
+            },
+            PainterPass {
+                width_rm: 13.0 * scale_unit * spacing_scale,
+                glaze_fraction: 0.68,
+                max_alpha_u8: 128,
+                grid_mult: 0.86,
+                err_thresh: 15.0,
+                overshoot_tol: 13.0,
+                max_steps: 22,
+                protect_neighbors: false,
+            },
+            PainterPass {
+                width_rm: 7.5 * scale_unit * spacing_scale,
+                glaze_fraction: 0.78,
+                max_alpha_u8: 148,
                 grid_mult: 0.90,
-                err_thresh: 22.0,
-                color_tol: 25.0,
-                max_steps: 9,
+                err_thresh: 18.0,
+                overshoot_tol: 15.0,
+                max_steps: 16,
+                protect_neighbors: false,
             },
             PainterPass {
-                width_rm: 5.0 * scale_unit * spacing_scale,
-                alpha_u8: 228,
-                grid_mult: 0.95,
-                err_thresh: 28.0,
-                color_tol: 24.0,
-                max_steps: 8,
+                width_rm: 4.5 * scale_unit * spacing_scale,
+                glaze_fraction: 0.86,
+                max_alpha_u8: 175,
+                grid_mult: 0.94,
+                err_thresh: 22.0,
+                overshoot_tol: 18.0,
+                max_steps: 12,
+                protect_neighbors: false,
             },
         ]
     };
@@ -1869,9 +2144,9 @@ fn generate_washes(
         let width_rm = pass.width_rm.clamp(3.2, 96.0);
         let radius_px = (width_rm * 0.5 * px_per_rm).max(1.0);
         let blur_rad = if options.preset == TracePreset::ColorWash {
-            (radius_px * 0.18).floor() as usize
+            (radius_px * 0.15).floor() as usize
         } else {
-            (radius_px * 0.40).floor() as usize
+            (radius_px * 0.35).floor() as usize
         };
         let target_rgb = blur_rgb(&base_target, w, h, blur_rad);
         let (gx, gy) = blurred_lum_gradients(&target_rgb, w, h);
@@ -1887,6 +2162,12 @@ fn generate_washes(
         }
         shuffle_cells(&mut cells, &mut rng);
 
+        let probe_r = if pass.protect_neighbors {
+            (radius_px * 0.55).round() as isize
+        } else {
+            0
+        };
+
         for (cx, cy) in cells {
             if strokes.len() >= stroke_budget {
                 break;
@@ -1899,9 +2180,9 @@ fn generate_washes(
                 continue;
             }
 
-            let mut err_sum = 0.0_f32;
+            let mut def_sum = 0.0_f32;
             let mut count = 0usize;
-            let mut best_err = -1.0_f32;
+            let mut best_def = -1.0_f32;
             let mut best_xy = (x0, y0);
 
             for py in y0..y1 {
@@ -1911,11 +2192,11 @@ fn generate_washes(
                     if is_paper_pixel(img.rgb[idx], img.lum[idx]) {
                         continue;
                     }
-                    let err = rgb_l2_dist(target_rgb[idx], sim.rgb[idx]);
-                    err_sum += err;
+                    let def = subtractive_deficit(sim.rgb[idx], target_rgb[idx]);
+                    def_sum += def;
                     count += 1;
-                    if err > best_err {
-                        best_err = err;
+                    if def > best_def {
+                        best_def = def;
                         best_xy = (px, py);
                     }
                 }
@@ -1923,33 +2204,36 @@ fn generate_washes(
             if count == 0 {
                 continue;
             }
-            let mean_err = err_sum / count as f32;
-            if mean_err < pass.err_thresh && best_err < pass.err_thresh * 1.65 {
+            let mean_def = def_sum / count as f32;
+            if mean_def < pass.err_thresh && best_def < pass.err_thresh * 1.65 {
                 continue;
             }
 
             let seed_idx = best_xy.1 * w + best_xy.0;
-            let target_color = if options.preset == TracePreset::ColorWash {
+            let cur_rgb = sim.rgb[seed_idx];
+            let safe_tgt = if options.preset == TracePreset::ColorWash && !pass.protect_neighbors {
                 base_target[seed_idx]
             } else {
-                target_rgb[seed_idx]
+                protected_target_rgb(&target_rgb, w, h, best_xy.0, best_xy.1, probe_r)
             };
 
             let (ink_color, sim_rgb, sim_alpha) = if options.profile.supports_color() {
-                let r = target_color[0].round().clamp(0.0, 255.0) as u8;
-                let g = target_color[1].round().clamp(0.0, 255.0) as u8;
-                let b = target_color[2].round().clamp(0.0, 255.0) as u8;
-                let a = pass.alpha_u8.clamp(1, 254);
+                let Some(([r, g, b], a)) = solve_subtractive_glaze(
+                    cur_rgb,
+                    safe_tgt,
+                    pass.glaze_fraction,
+                    pass.max_alpha_u8,
+                ) else {
+                    continue;
+                };
                 (
                     InkColor::Rgba(Rgba::new(r, g, b, a)),
                     [f32::from(r), f32::from(g), f32::from(b)],
                     f32::from(a) / 255.0,
                 )
             } else {
-                let lum = (0.2126 * target_color[0]
-                    + 0.7152 * target_color[1]
-                    + 0.0722 * target_color[2])
-                    / 255.0;
+                let lum =
+                    (0.2126 * safe_tgt[0] + 0.7152 * safe_tgt[1] + 0.0722 * safe_tgt[2]) / 255.0;
                 let resolved = DevicePalette::resolve_color(
                     options.profile,
                     options.wash_tool,
@@ -1963,36 +2247,37 @@ fn generate_washes(
                     BrushTool::Highlighter => 0.35_f32,
                     _ => 0.16_f32,
                 };
-                (
-                    InkColor::Grayscale(lum),
-                    [f32::from(rgb.r), f32::from(rgb.g), f32::from(rgb.b)],
-                    a,
-                )
+                let candidate = [f32::from(rgb.r), f32::from(rgb.g), f32::from(rgb.b)];
+                let after = apply_multiply_rgb(cur_rgb, candidate, a);
+                if rgb_l2_dist(after, safe_tgt) >= rgb_l2_dist(cur_rgb, safe_tgt) {
+                    continue;
+                }
+                (InkColor::Grayscale(lum), candidate, a)
             };
 
-            let work_pts = trace_curved_brush_stroke(
+            let work_pts = trace_subtractive_glaze_stroke(
                 best_xy.0 as f32 + 0.5,
                 best_xy.1 as f32 + 0.5,
-                target_color,
+                sim_rgb,
+                sim_alpha,
                 &target_rgb,
                 img,
                 sim,
                 &gx,
                 &gy,
                 radius_px,
-                pass.color_tol,
+                pass.overshoot_tol,
                 pass.max_steps,
                 &mut rng,
             );
 
-            // Convert to native `.rm` coordinates.
             let native_pts: Vec<Vec2> = work_pts
                 .iter()
                 .map(|&(fx, fy)| framing.work_to_native(fx, fy, w, h, canvas))
                 .collect();
 
             // Constant-width smooth Shader/Highlighter strokes avoid self-overlapping joints and
-            // render as clean, soft, painterly round-capped strokes.
+            // render as clean, soft, painterly round-capped watercolor glazes.
             let brush = BrushConfig::preset(options.wash_tool)
                 .color(ink_color)
                 .base_width(width_rm)
@@ -2007,7 +2292,7 @@ fn generate_washes(
                 &native_pts,
                 next_salt(stroke_salt),
             )?);
-            sim.paint_polyline(&work_pts, radius_px, sim_rgb, sim_alpha);
+            sim.paint_polyline(&work_pts, radius_px, sim_rgb, sim_alpha, true);
         }
     }
 
@@ -2180,7 +2465,7 @@ fn generate_shading(
             )?);
 
             let sim_a = (0.20 + 0.55 * pressure).clamp(0.15, 0.80);
-            sim.paint_polyline(&work_pts, radius_px, [18.0, 18.0, 18.0], sim_a);
+            sim.paint_polyline(&work_pts, radius_px, [18.0, 18.0, 18.0], sim_a, false);
         }
     }
 
@@ -2416,7 +2701,13 @@ fn generate_tonal_sketch_shading(
 
             let eff_alpha = (0.14 + 0.78 * pressure.powf(1.15)).clamp(0.10, 0.92);
             let ink_v = ink_lum * 255.0;
-            sim.paint_polyline(&filtered_pts, radius_px, [ink_v, ink_v, ink_v], eff_alpha);
+            sim.paint_polyline(
+                &filtered_pts,
+                radius_px,
+                [ink_v, ink_v, ink_v],
+                eff_alpha,
+                false,
+            );
         }
     }
 
@@ -2627,7 +2918,7 @@ fn generate_linework(
                 &native_pts,
                 next_salt(stroke_salt),
             )?);
-            sim.paint_polyline(&work_pts, radius_px, [10.0, 10.0, 10.0], 0.90);
+            sim.paint_polyline(&work_pts, radius_px, [10.0, 10.0, 10.0], 0.90, false);
         }
     }
 
