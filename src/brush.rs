@@ -1079,10 +1079,14 @@ mod tests {
             assert_eq!(a, b);
             assert_eq!(a.line.tool, tool.pen_tool());
             assert!(a.line.points.len() >= 10);
-            if tool.is_translucent() {
-                assert_eq!(a.extra_value_data, vec![0x84, 0x01, 200, 120, 50, 96]);
-            } else {
+            if tool.is_eraser() {
                 assert!(a.extra_value_data.is_empty());
+            } else {
+                assert_eq!(
+                    a.line.color,
+                    crate::palette::NamedColor::Highlight.pen_color()
+                );
+                assert_eq!(a.extra_value_data, vec![0x84, 0x01, 200, 120, 50, 96]);
             }
         }
 

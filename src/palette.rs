@@ -236,9 +236,11 @@ impl DevicePalette {
     /// - `Eraser` always resolves to white without RGBA extensions.
     /// - `Remarkable2` maps every color to grayscale native palette entries with empty
     ///   `extra_value_data`.
-    /// - `PaperPro` and `PaperProMove` map pens to native color `PenColor` entries and encode
-    ///   `Highlighter` / `Shader` strokes using `PenColor::Highlight` plus `[0x84, 0x01, B, G, R, A]`
-    ///   extension bytes.
+    /// - `PaperPro` and `PaperProMove` map `InkColor::Named` and `InkColor::Grayscale` on opaque
+    ///   pens to native `PenColor` entries with empty `extra_value_data`, encode arbitrary
+    ///   `InkColor::Rgba` on opaque pens via `PenColor::Highlight` plus `[0x84, 0x01, B, G, R, A]`
+    ///   (supported natively across all Paper Pro brushes), and encode `Highlighter` / `Shader`
+    ///   strokes using `PenColor::Highlight` plus translucent BGRA extension bytes.
     pub fn resolve_color(profile: CanvasProfile, tool: BrushTool, color: InkColor) -> EncodedColor {
         if tool.is_eraser() {
             return EncodedColor {
@@ -269,15 +271,27 @@ impl DevicePalette {
             };
         }
 
-        let pen_color = match color {
-            InkColor::Named(named) => named.pen_color(),
-            InkColor::Grayscale(l) => Self::grayscale_pen_color(l),
-            InkColor::Rgba(rgba) => Self::nearest_color_pen(rgba).pen_color(),
-        };
-
-        EncodedColor {
-            pen_color,
-            extra_value_data: Vec::new(),
+        match color {
+            InkColor::Named(named) => EncodedColor {
+                pen_color: named.pen_color(),
+                extra_value_data: Vec::new(),
+            },
+            InkColor::Grayscale(l) => EncodedColor {
+                pen_color: Self::grayscale_pen_color(l),
+                extra_value_data: Vec::new(),
+            },
+            InkColor::Rgba(rgba) => {
+                // Empirical Paper Pro hardware behavior: all opaque brushes honor
+                // `[0x84, 0x01, B, G, R, A]` when `line.color == PenColor::Highlight` (9)
+                // and composite with opaque SourceOver. Keep alpha in `1..=254` so `rmscene`
+                // preserves the exact byte rather than substituting a fallback opacity.
+                let encoded_alpha = rgba.a.clamp(1, 254);
+                let ext = rgba.with_alpha(encoded_alpha).to_bgra_extension().to_vec();
+                EncodedColor {
+                    pen_color: NamedColor::Highlight.pen_color(),
+                    extra_value_data: ext,
+                }
+            }
         }
     }
 
@@ -364,27 +378,6 @@ impl DevicePalette {
             NamedColor::White.pen_color()
         }
     }
-
-    fn nearest_color_pen(target: Rgba) -> NamedColor {
-        let mut best = NamedColor::Black;
-        let mut best_dist = f32::INFINITY;
-        for &candidate in NamedColor::COLOR_PEN_PALETTE {
-            let c = candidate.rgba();
-            // Redmean perceptual weighted RGB distance.
-            let r_mean = (f32::from(target.r) + f32::from(c.r)) * 0.5;
-            let dr = f32::from(target.r) - f32::from(c.r);
-            let dg = f32::from(target.g) - f32::from(c.g);
-            let db = f32::from(target.b) - f32::from(c.b);
-            let dist = (2.0 + r_mean / 256.0) * dr * dr
-                + 4.0 * dg * dg
-                + (2.0 + (255.0 - r_mean) / 256.0) * db * db;
-            if dist < best_dist {
-                best_dist = dist;
-                best = candidate;
-            }
-        }
-        best
-    }
 }
 
 #[cfg(test)]
@@ -443,13 +436,24 @@ mod tests {
     #[test]
     fn paper_pro_and_move_encode_color_pens_and_shader_rgba() {
         for profile in [CanvasProfile::PaperPro, CanvasProfile::PaperProMove] {
-            let blue = DevicePalette::resolve_color(
+            let named_blue = DevicePalette::resolve_color(
                 profile,
                 BrushTool::Fineliner,
-                InkColor::Rgba(Rgba::rgb(70, 100, 205)),
+                InkColor::Named(NamedColor::Blue),
             );
-            assert_eq!(blue.pen_color, NamedColor::Blue.pen_color());
-            assert!(blue.extra_value_data.is_empty());
+            assert_eq!(named_blue.pen_color, NamedColor::Blue.pen_color());
+            assert!(named_blue.extra_value_data.is_empty());
+
+            let custom_amber = DevicePalette::resolve_color(
+                profile,
+                BrushTool::Paintbrush,
+                InkColor::Rgba(Rgba::rgb(238, 168, 78)),
+            );
+            assert_eq!(custom_amber.pen_color, NamedColor::Highlight.pen_color());
+            assert_eq!(
+                custom_amber.extra_value_data,
+                vec![0x84, 0x01, 78, 168, 238, 254]
+            );
 
             let shader = DevicePalette::resolve_color(
                 profile,
