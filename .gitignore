@@ -1,0 +1,6 @@
+/target/
+/.tmp/
+/.workspaces/
+/.cache/
+/.codegraph/
+/.pi-subagents/

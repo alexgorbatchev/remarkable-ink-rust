@@ -1,0 +1,22 @@
+[package]
+name = "remarkable-ink"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "High-level reMarkable native ink synthesis: declarative scenes, brush physics, calibration swatches, and image-to-ink decomposition"
+license = "MIT"
+repository = "https://github.com/alexgorbatchev/remarkable-ink-rust"
+
+[features]
+default = []
+raster = ["dep:image"]
+
+[dependencies]
+rmscene = { git = "https://github.com/alexgorbatchev/rmscene-rust.git", rev = "1249aeb2354c575763bf311f1ddc9d0e862d0dee" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"], optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"
