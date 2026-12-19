@@ -497,7 +497,7 @@ impl TraceOptions {
                 preset,
                 fit_mode: FitMode::Contain,
                 margins: PageMargins::default(),
-                max_working_dim: DEFAULT_MAX_WORKING_DIM,
+                max_working_dim: 640,
                 enable_washes: true,
                 enable_shading: true,
                 enable_linework: true,
@@ -517,8 +517,8 @@ impl TraceOptions {
                 curvature_weight: 0.7,
                 min_contour_pixels: 8,
                 budget: StrokeBudget::unlimited()
-                    .max_strokes(7_800)
-                    .max_points(120_000)
+                    .max_strokes(9_600)
+                    .max_points(130_000)
                     .simplify_tolerance(0.85),
                 seed: DEFAULT_TRACE_SEED,
                 author_uuid: None,
@@ -802,21 +802,40 @@ pub fn trace_dynamic_image(image: &DynamicImage, options: &TraceOptions) -> Resu
     let mut sim_canvas = SimCanvas::new(working.width, working.height);
 
     let total_budget = options.budget.max_strokes.unwrap_or(10_000);
-    let wash_budget = match (options.enable_shading, options.enable_linework) {
-        (true, true) => ((total_budget as f32) * 0.70).round().max(16.0) as usize,
-        (false, true) => ((total_budget as f32) * 0.82).round().max(16.0) as usize,
-        (true, false) => ((total_budget as f32) * 0.78).round().max(16.0) as usize,
-        (false, false) => total_budget,
+    let opaque_wash_mode = options.enable_washes && !options.wash_tool.is_translucent();
+    let wash_budget = match (
+        opaque_wash_mode,
+        options.enable_shading,
+        options.enable_linework,
+    ) {
+        (true, true, true) => ((total_budget as f32) * 0.82).round().max(16.0) as usize,
+        (true, false, true) => ((total_budget as f32) * 0.88).round().max(16.0) as usize,
+        (true, true, false) => ((total_budget as f32) * 0.90).round().max(16.0) as usize,
+        (false, true, true) => ((total_budget as f32) * 0.70).round().max(16.0) as usize,
+        (false, false, true) => ((total_budget as f32) * 0.82).round().max(16.0) as usize,
+        (false, true, false) => ((total_budget as f32) * 0.78).round().max(16.0) as usize,
+        (_, false, false) => total_budget,
     };
-    let shading_budget = match (options.enable_washes, options.enable_linework) {
-        (true, true) => ((total_budget as f32) * 0.20).round().max(16.0) as usize,
-        (false, true) => ((total_budget as f32) * 0.74).round().max(16.0) as usize,
-        (true, false) => ((total_budget as f32) * 0.22).round().max(16.0) as usize,
-        (false, false) => total_budget,
+    let shading_budget = match (
+        opaque_wash_mode,
+        options.enable_washes,
+        options.enable_linework,
+    ) {
+        (true, true, true) => ((total_budget as f32) * 0.08).round().max(16.0) as usize,
+        (true, true, false) => ((total_budget as f32) * 0.10).round().max(16.0) as usize,
+        (false, true, true) => ((total_budget as f32) * 0.20).round().max(16.0) as usize,
+        (_, false, true) => ((total_budget as f32) * 0.74).round().max(16.0) as usize,
+        (false, true, false) => ((total_budget as f32) * 0.22).round().max(16.0) as usize,
+        (_, false, false) => total_budget,
     };
-    let linework_budget = match (options.enable_washes, options.enable_shading) {
-        (false, false) => total_budget,
-        _ => ((total_budget as f32) * 0.14).round().max(16.0) as usize,
+    let linework_budget = match (
+        opaque_wash_mode,
+        options.enable_washes,
+        options.enable_shading,
+    ) {
+        (_, false, false) => total_budget,
+        (true, _, _) => ((total_budget as f32) * 0.10).round().max(16.0) as usize,
+        (false, _, _) => ((total_budget as f32) * 0.14).round().max(16.0) as usize,
     };
 
     let mut layers = Vec::new();
@@ -1959,6 +1978,7 @@ fn opaque_stroke_improves_canvas(
     let mut before_err = 0.0_f32;
     let mut after_err = 0.0_f32;
     let mut regressed = 0usize;
+    let mut solid_pts = 0usize;
     for &(fx, fy, _, alpha) in tapered_work_pts {
         let ix = (fx.floor() as isize).clamp(0, (w - 1) as isize) as usize;
         let iy = (fy.floor() as isize).clamp(0, (h - 1) as isize) as usize;
@@ -1973,13 +1993,19 @@ fn opaque_stroke_improves_canvas(
         ];
         let d_before = rgb_l2_dist(cur, tgt);
         let d_after = rgb_l2_dist(next, tgt);
-        if d_after > d_before + 6.0 {
-            regressed += 1;
+        if alpha >= 0.55 {
+            solid_pts += 1;
+            if d_after > d_before + 6.0 {
+                regressed += 1;
+            }
         }
-        before_err += d_before;
-        after_err += d_after;
+        before_err += d_before * alpha;
+        after_err += d_after * alpha;
     }
-    if regressed * 5 > tapered_work_pts.len() {
+    // Reject long broad strokes that damage more than 20% of their solid core (e.g. sky slicing
+    // across a bright sun), while letting short tapered fine-detail strokes (eyes, lips, needles)
+    // land cleanly whenever they reduce net weighted error.
+    if solid_pts >= 5 && regressed * 5 > solid_pts {
         return false;
     }
     after_err < before_err * 0.92
@@ -2352,7 +2378,7 @@ fn trace_structure_stroke(
 ) -> Vec<(f32, f32)> {
     let w = raw_img.width;
     let h = raw_img.height;
-    let step_px = (radius_px * 0.58).clamp(1.2, 16.0);
+    let step_px = (radius_px * 0.58).clamp(0.75, 16.0);
     // Gentle atmospheric horizontal fallback (±7 deg) instead of noisy random angles.
     let fallback_angle = (rng.next_f32() - 0.5) * 0.24;
     let fallback = Vec2::new(fallback_angle.cos(), fallback_angle.sin());
@@ -2397,7 +2423,7 @@ fn trace_structure_stroke(
                 }
                 if !pts.is_empty() {
                     let d_canvas = rgb_l2_dist(tgt, sim.rgb[nidx]);
-                    if d_stroke > d_canvas * 0.88 {
+                    if d_stroke > d_canvas * 0.95 {
                         break;
                     }
                 }
@@ -2422,7 +2448,9 @@ fn trace_structure_stroke(
     out.extend(fwd);
 
     if out.len() == 1 {
-        let dab = (radius_px * 0.45).clamp(0.8, 6.0);
+        // Keep short fine-detail dabs elongated along the structure tangent (~2:1 almond shape)
+        // rather than stubby circular polka dots.
+        let dab = (radius_px * 0.82).clamp(0.75, 5.2);
         let p0 = (
             (seed_x - init_dir.x * dab).clamp(0.0, (w - 1) as f32),
             (seed_y - init_dir.y * dab).clamp(0.0, (h - 1) as f32),
@@ -2504,25 +2532,25 @@ fn generate_opaque_painterly_washes(
     let passes = [
         // Pass 0: Broad seamless gouache underpainting covering 100% of the canvas top-to-bottom.
         OpaquePainterPass {
-            width_rm: 76.0 * scale_unit * spacing_scale,
-            grid_mult: 0.68,
+            width_rm: 88.0 * scale_unit * spacing_scale,
+            grid_mult: 0.78,
             blur_scale: 0.42,
-            color_tol: 54.0,
-            err_thresh: 8.0,
+            color_tol: 56.0,
+            err_thresh: 14.0,
             max_steps: 64,
-            min_taper: 0.50,
-            tip_pressure: 0.68,
+            min_taper: 0.52,
+            tip_pressure: 0.70,
             peak_pressure: 0.96,
             band_ordered: true,
             boundary_pinch: false,
         },
-        // Pass 1: Major planes — glowing sun disk, cloud ribbons, mountain ridges, cliff/tree masses.
+        // Pass 1: Major planes — glowing sun disk, cloud ribbons, mountain ridges, head/torso masses.
         OpaquePainterPass {
-            width_rm: 32.0 * scale_unit * spacing_scale,
-            grid_mult: 0.88,
+            width_rm: 36.0 * scale_unit * spacing_scale,
+            grid_mult: 0.86,
             blur_scale: 0.12,
             color_tol: 22.0,
-            err_thresh: 9.0,
+            err_thresh: 13.0,
             max_steps: 36,
             min_taper: 0.22,
             tip_pressure: 0.42,
@@ -2530,27 +2558,27 @@ fn generate_opaque_painterly_washes(
             band_ordered: false,
             boundary_pinch: true,
         },
-        // Pass 2: Medium form modeling — sunlit clouds, sun rim, valley mist wisps, rock facets.
+        // Pass 2: Medium form modeling — sunlit clouds, cheek planes, brow ridge, rock facets.
         OpaquePainterPass {
-            width_rm: 16.5 * scale_unit * spacing_scale,
-            grid_mult: 0.92,
-            blur_scale: 0.08,
-            color_tol: 19.0,
+            width_rm: 17.5 * scale_unit * spacing_scale,
+            grid_mult: 0.90,
+            blur_scale: 0.06,
+            color_tol: 18.0,
             err_thresh: 12.0,
-            max_steps: 26,
+            max_steps: 24,
             min_taper: 0.18,
             tip_pressure: 0.34,
             peak_pressure: 0.95,
             band_ordered: false,
             boundary_pinch: true,
         },
-        // Pass 3: Fine painterly detail — pine boughs, backlit branches, distant ridge conifers, ferns.
+        // Pass 3: Fine painterly detail — eye sockets, lips, hands, pine boughs, branches, ferns.
         OpaquePainterPass {
-            width_rm: 8.6 * scale_unit * spacing_scale,
-            grid_mult: 0.96,
-            blur_scale: 0.04,
+            width_rm: 8.2 * scale_unit * spacing_scale,
+            grid_mult: 0.92,
+            blur_scale: 0.02,
             color_tol: 20.0,
-            err_thresh: 16.0,
+            err_thresh: 10.5,
             max_steps: 20,
             min_taper: 0.14,
             tip_pressure: 0.28,
@@ -2558,13 +2586,13 @@ fn generate_opaque_painterly_washes(
             band_ordered: false,
             boundary_pinch: true,
         },
-        // Pass 4: Micro highlights & razor-tapered accents — sky peeks, warm rim-light, fern fronds.
+        // Pass 4: Crisp detail — eyelids, irises, lip line, nostrils, pine needles, fern fronds.
         OpaquePainterPass {
-            width_rm: 4.6 * scale_unit * spacing_scale,
-            grid_mult: 1.00,
+            width_rm: 4.0 * scale_unit * spacing_scale,
+            grid_mult: 0.94,
             blur_scale: 0.0,
-            color_tol: 19.0,
-            err_thresh: 19.0,
+            color_tol: 16.0,
+            err_thresh: 10.5,
             max_steps: 14,
             min_taper: 0.14,
             tip_pressure: 0.24,
@@ -2572,10 +2600,24 @@ fn generate_opaque_painterly_washes(
             band_ordered: false,
             boundary_pinch: false,
         },
+        // Pass 5: Micro razor accents — pupils, catchlights, eye/mouth corners, fine twigs.
+        OpaquePainterPass {
+            width_rm: 2.2 * scale_unit * spacing_scale,
+            grid_mult: 0.96,
+            blur_scale: 0.0,
+            color_tol: 15.0,
+            err_thresh: 11.5,
+            max_steps: 10,
+            min_taper: 0.14,
+            tip_pressure: 0.22,
+            peak_pressure: 0.98,
+            band_ordered: false,
+            boundary_pinch: false,
+        },
     ];
-    // Cumulative budget ceilings per pass: Pass 0..2 always complete full-canvas coverage for
-    // coherent forms (sun disk, clouds, mountain ridges), while Pass 3..4 finish crisp detail.
-    let pass_ceilings: [f32; 5] = [0.20, 0.42, 0.66, 0.87, 1.0];
+    // Cumulative budget ceilings per pass: Pass 0 always finishes 100% canvas coverage cleanly,
+    // while Pass 3..5 reserve 56% of the wash budget for spatially fair fine & micro brushwork.
+    let pass_ceilings: [f32; 6] = [0.16, 0.28, 0.44, 0.64, 0.84, 1.0];
 
     let mut rng = SeededRng::new(options.seed ^ 0x5741_5348);
     let mut strokes = Vec::new();
@@ -2588,14 +2630,14 @@ fn generate_opaque_painterly_washes(
         if strokes.len() >= stroke_budget {
             break;
         }
-        let width_rm = pass.width_rm.clamp(3.0, 92.0);
-        let radius_px = (width_rm * 0.5 * px_per_rm).max(1.0);
+        let width_rm = pass.width_rm.clamp(1.8, 96.0);
+        let radius_px = (width_rm * 0.5 * px_per_rm).max(0.55);
         let blur_rad = (radius_px * pass.blur_scale).floor() as usize;
         let target_rgb = blur_rgb(&base_target, w, h, blur_rad);
         let tensor_rad = (radius_px * 1.35).round().clamp(2.0, 14.0) as usize;
         let structure = StructureField::from_rgb(&target_rgb, w, h, tensor_rad);
 
-        let cell_px = (radius_px * pass.grid_mult * 2.0).max(2.0);
+        let cell_px = (radius_px * pass.grid_mult * 2.0).max(1.5);
         let cols = ((w as f32) / cell_px).ceil().max(1.0) as usize;
         let rows = ((h as f32) / cell_px).ceil().max(1.0) as usize;
         let mut cells: Vec<(usize, usize)> = Vec::with_capacity(cols * rows);
@@ -2617,15 +2659,20 @@ fn generate_opaque_painterly_washes(
             }
             shuffle_cells(&mut cells, &mut rng);
         } else {
-            // Prioritize highest-error cells for fine detail & micro accents (pine needles, ferns,
-            // rim-light, cliff facets).
-            let mut scored: Vec<(f32, usize, usize)> = Vec::with_capacity(cols * rows);
+            // Spatially stratified round-robin salience across fine macro-tiles (~75x75 native
+            // units each) so individual facial features (each eye, nose, mouth, fingers) occupy
+            // their own tiles and never compete against hairlines or cloth folds.
+            let tile_cols = cols.clamp(1, 20);
+            let tile_rows = rows.clamp(1, 26);
+            let mut tile_buckets: Vec<Vec<(f32, usize, usize)>> =
+                vec![Vec::new(); tile_cols * tile_rows];
             for cy in 0..rows {
                 let y0 = ((cy as f32) * cell_px).floor() as usize;
                 let y1 = ((((cy + 1) as f32) * cell_px).ceil() as usize).min(h);
                 if y0 >= y1 {
                     continue;
                 }
+                let ty = (cy * tile_rows) / rows;
                 for cx in 0..cols {
                     let x0 = ((cx as f32) * cell_px).floor() as usize;
                     let x1 = ((((cx + 1) as f32) * cell_px).ceil() as usize).min(w);
@@ -2637,6 +2684,7 @@ fn generate_opaque_painterly_washes(
                     let mut sum = 0.0_f32;
                     let mut cnt = 0usize;
                     let mut peak = 0.0_f32;
+                    let mut max_edge = 0.0_f32;
                     for &py in &ys {
                         for &px in &xs {
                             let pidx = py * w + px;
@@ -2645,17 +2693,40 @@ fn generate_opaque_painterly_washes(
                                 sum += e;
                                 cnt += 1;
                                 peak = peak.max(e);
+                                max_edge = max_edge.max(structure.strength[pidx]);
                             }
                         }
                     }
-                    let mean = if cnt > 0 { sum / cnt as f32 } else { 0.0 };
-                    let jitter = rng.next_f32() * 6.0;
-                    scored.push((mean * 0.55 + peak * 0.45 + jitter, cx, cy));
+                    if cnt == 0 {
+                        continue;
+                    }
+                    let mean = sum / cnt as f32;
+                    if mean < pass.err_thresh * 0.75 && peak < pass.err_thresh * 1.15 {
+                        continue;
+                    }
+                    let err_score = mean * 0.50 + peak * 0.50;
+                    let salience = err_score * (1.0 + 0.75 * max_edge);
+                    let jitter = rng.next_f32() * 1.8;
+                    let tx = (cx * tile_cols) / cols;
+                    tile_buckets[ty * tile_cols + tx].push((salience + jitter, cx, cy));
                 }
             }
-            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-            for (_, cx, cy) in scored {
-                cells.push((cx, cy));
+            for bucket in &mut tile_buckets {
+                bucket.sort_by(|a, b| b.0.total_cmp(&a.0));
+            }
+            let mut active_tiles: Vec<usize> = tile_buckets
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, b)| (!b.is_empty()).then_some(idx))
+                .collect();
+            active_tiles.sort_by(|&a, &b| tile_buckets[b][0].0.total_cmp(&tile_buckets[a][0].0));
+            let max_depth = tile_buckets.iter().map(Vec::len).max().unwrap_or(0);
+            for rank in 0..max_depth {
+                for &tidx in &active_tiles {
+                    if let Some(&(_, cx, cy)) = tile_buckets[tidx].get(rank) {
+                        cells.push((cx, cy));
+                    }
+                }
             }
         }
 
@@ -2740,7 +2811,11 @@ fn generate_opaque_painterly_washes(
                 !pass.band_ordered,
                 &mut rng,
             );
-            if work_pts.len() < 2 {
+            // Broad/medium passes (Pass 1..2) should lay graceful directional sweeps rather than
+            // isolated circular dabs; fine/micro passes (Pass 3..5) may place short tapered dabs
+            // for pupils, eyelids, nostrils, and foliage accents.
+            let min_pts = if (1..=2).contains(&pass_idx) { 4 } else { 2 };
+            if work_pts.len() < min_pts {
                 continue;
             }
 
@@ -2775,7 +2850,7 @@ fn generate_opaque_painterly_washes(
                 };
 
                 let w_scale = (pass.min_taper + (1.0 - pass.min_taper) * bell) * clearance;
-                let pt_w_rm = (width_rm * w_scale).max(1.2);
+                let pt_w_rm = (width_rm * w_scale).max(0.7);
                 let pt_pressure = (pass.tip_pressure
                     + (pass.peak_pressure - pass.tip_pressure) * bell)
                     .clamp(0.18, 0.98);
@@ -3210,15 +3285,41 @@ fn generate_shading(
         );
     }
 
-    // When `washes` is enabled (Painterly), mass in true opaque Black shadow silhouettes and
-    // dark foreground foliage/cliff planes where Shader washes cap out as matte charcoal on
-    // Gallery 3, while leaving midtone hills, mist, and sky completely clean.
+    // When `washes` is enabled (Painterly), reinforce remaining dark shadow planes. When opaque
+    // 24-bit color washes are active on a color profile, compare against calibrated target colors
+    // and paint color-matched deep shadow pigments (so warm umber/mahogany cloth stays rich
+    // brown instead of getting harsh pure-black scribbles).
     let w = img.width;
     let h = img.height;
     let scale_unit = (framing.bounds.width / 1500.0).clamp(0.45, 1.35);
     let px_per_rm = w as f32 / framing.bounds.width.max(1.0);
     let mut rng = SeededRng::new(options.seed ^ 0x5348_4144);
     let mut strokes = Vec::new();
+    let color_matched_shadows =
+        !options.wash_tool.is_translucent() && options.profile.supports_color();
+
+    let target_rgb: Vec<[f32; 3]> = if color_matched_shadows {
+        img.rgb
+            .iter()
+            .map(|&c| calibrate_opaque_for_eink(c))
+            .collect()
+    } else {
+        img.lum
+            .iter()
+            .map(|&l| {
+                let v = l * 255.0;
+                [v, v, v]
+            })
+            .collect()
+    };
+    let target_lum: Vec<f32> = if color_matched_shadows {
+        target_rgb
+            .iter()
+            .map(|c| (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255.0)
+            .collect()
+    } else {
+        img.lum.clone()
+    };
 
     let shadow_cutoff = options.shading_highlight_cutoff.min(0.32);
     let passes: [(f32, f32, f32, usize); 3] = [
@@ -3227,15 +3328,7 @@ fn generate_shading(
         (4.0 * scale_unit, shadow_cutoff * 0.65, 0.88, 9),
     ];
 
-    let gray_rgb: Vec<[f32; 3]> = img
-        .lum
-        .iter()
-        .map(|&l| {
-            let v = l * 255.0;
-            [v, v, v]
-        })
-        .collect();
-    let structure = StructureField::from_rgb(&gray_rgb, w, h, 3);
+    let structure = StructureField::from_rgb(&target_rgb, w, h, 3);
     let thickness_scale = options.shading_tool.default_thickness_scale();
 
     for &(width_rm, lum_max, grid_mult, max_steps) in
@@ -3274,12 +3367,12 @@ fn generate_shading(
                 let row = py * w;
                 for px in x0..x1 {
                     let idx = row + px;
-                    let tgt_l = img.lum[idx];
+                    let tgt_l = target_lum[idx];
                     if tgt_l >= lum_max {
                         continue;
                     }
                     let sim_l = sim.pixel_lum(px, py);
-                    let deficit = (sim_l - tgt_l).max(0.0) + (lum_max - tgt_l) * 0.35;
+                    let deficit = (sim_l - tgt_l).max(0.0);
                     if deficit > best_deficit {
                         best_deficit = deficit;
                         best_xy = (px, py);
@@ -3287,34 +3380,45 @@ fn generate_shading(
                 }
             }
 
-            if best_deficit < 0.05 {
+            if best_deficit < 0.08 {
                 continue;
             }
 
             let seed_idx = best_xy.1 * w + best_xy.0;
-            let tgt_l = img.lum[seed_idx];
-            let target_gray = [tgt_l * 255.0; 3];
+            let tgt_l = target_lum[seed_idx];
+            let tgt_c = target_rgb[seed_idx];
+            let (ink_color, sim_rgb) = if color_matched_shadows {
+                let r = tgt_c[0].round().clamp(0.0, 255.0) as u8;
+                let g = tgt_c[1].round().clamp(0.0, 255.0) as u8;
+                let b = tgt_c[2].round().clamp(0.0, 255.0) as u8;
+                (
+                    InkColor::Rgba(Rgba::new(r, g, b, 254)),
+                    [f32::from(r), f32::from(g), f32::from(b)],
+                )
+            } else {
+                (InkColor::Named(NamedColor::Black), [10.0, 10.0, 10.0])
+            };
             let work_pts = trace_structure_stroke(
                 best_xy.0 as f32 + 0.5,
                 best_xy.1 as f32 + 0.5,
-                target_gray,
-                &gray_rgb,
+                tgt_c,
+                &target_rgb,
                 img,
                 sim,
                 &structure,
                 radius_px,
-                32.0,
+                if color_matched_shadows { 24.0 } else { 32.0 },
                 max_steps,
-                false,
+                color_matched_shadows,
                 &mut rng,
             );
-            // Keep opaque black shadow strokes strictly inside dark shadow regions.
+            // Keep opaque shadow strokes strictly inside dark shadow regions.
             let dark_pts: Vec<(f32, f32)> = work_pts
                 .into_iter()
                 .filter(|&(fx, fy)| {
                     let ix = (fx.floor() as isize).clamp(0, (w - 1) as isize) as usize;
                     let iy = (fy.floor() as isize).clamp(0, (h - 1) as isize) as usize;
-                    img.lum[iy * w + ix] < lum_max + 0.03
+                    target_lum[iy * w + ix] < lum_max + 0.03
                 })
                 .collect();
             if dark_pts.len() < 2 {
@@ -3337,22 +3441,125 @@ fn generate_shading(
                 native_tapered.push((framing.work_to_native(fx, fy, w, h, canvas), w_pt, p_pt));
                 sim_tapered.push((fx, fy, eff_r, eff_a));
             }
+            if color_matched_shadows
+                && !opaque_stroke_improves_canvas(&sim_tapered, sim_rgb, &target_rgb, sim)
+            {
+                continue;
+            }
 
             let _ = next_salt(stroke_salt);
             strokes.push(build_tapered_stroke(
                 options.profile,
                 options.shading_tool,
-                InkColor::Named(NamedColor::Black),
+                ink_color,
                 &native_tapered,
                 thickness_scale,
                 11.0,
             ));
-            sim.paint_tapered_polyline(&sim_tapered, [10.0, 10.0, 10.0], false);
+            sim.paint_tapered_polyline(&sim_tapered, sim_rgb, false);
         }
     }
 
-    // Fallback to clean directional shadow hatching if the image is a pure synthetic grayscale
-    // gradient with no dark deficits left on SimCanvas.
+    // If opaque washes already covered the image so accurately that no large luminance deficits
+    // remain, reinforce the deepest shadow contours with subtle color-matched shadow strokes so
+    // the `shading` layer still provides separable tonal depth on dark regions.
+    if strokes.is_empty() && shadow_cutoff > 0.02 {
+        let width_rm = (6.5 * scale_unit).clamp(2.2, 12.0);
+        let radius_px = (width_rm * 0.5 * px_per_rm).max(0.85);
+        let cell_px = (radius_px * 2.2).max(3.0);
+        let cols = ((w as f32) / cell_px).ceil().max(1.0) as usize;
+        let rows = ((h as f32) / cell_px).ceil().max(1.0) as usize;
+        let fallback_cap = stroke_budget.min(32);
+        let lum_limit = shadow_cutoff * 0.85;
+        'fallback: for cy in 0..rows {
+            for cx in 0..cols {
+                if strokes.len() >= fallback_cap {
+                    break 'fallback;
+                }
+                let x0 = ((cx as f32) * cell_px).floor() as usize;
+                let y0 = ((cy as f32) * cell_px).floor() as usize;
+                let x1 = ((((cx + 1) as f32) * cell_px).ceil() as usize).min(w);
+                let y1 = ((((cy + 1) as f32) * cell_px).ceil() as usize).min(h);
+                let mut darkest = lum_limit;
+                let mut best_xy = None;
+                for py in y0..y1 {
+                    let row = py * w;
+                    for px in x0..x1 {
+                        let l = target_lum[row + px];
+                        if l < darkest {
+                            darkest = l;
+                            best_xy = Some((px, py));
+                        }
+                    }
+                }
+                let Some((bx, by)) = best_xy else {
+                    continue;
+                };
+                let seed_idx = by * w + bx;
+                let tgt_c = target_rgb[seed_idx];
+                let (ink_color, sim_rgb) = if color_matched_shadows {
+                    let r = tgt_c[0].round().clamp(0.0, 255.0) as u8;
+                    let g = tgt_c[1].round().clamp(0.0, 255.0) as u8;
+                    let b = tgt_c[2].round().clamp(0.0, 255.0) as u8;
+                    (
+                        InkColor::Rgba(Rgba::new(r, g, b, 254)),
+                        [f32::from(r), f32::from(g), f32::from(b)],
+                    )
+                } else {
+                    (InkColor::Named(NamedColor::Black), [10.0, 10.0, 10.0])
+                };
+                let work_pts = trace_structure_stroke(
+                    bx as f32 + 0.5,
+                    by as f32 + 0.5,
+                    tgt_c,
+                    &target_rgb,
+                    img,
+                    sim,
+                    &structure,
+                    radius_px,
+                    24.0,
+                    8,
+                    false,
+                    &mut rng,
+                );
+                let dark_pts: Vec<(f32, f32)> = work_pts
+                    .into_iter()
+                    .filter(|&(fx, fy)| {
+                        let ix = (fx.floor() as isize).clamp(0, (w - 1) as isize) as usize;
+                        let iy = (fy.floor() as isize).clamp(0, (h - 1) as isize) as usize;
+                        target_lum[iy * w + ix] < lum_limit + 0.04
+                    })
+                    .collect();
+                if dark_pts.len() < 2 {
+                    continue;
+                }
+                let m = dark_pts.len();
+                let mut native_tapered = Vec::with_capacity(m);
+                let mut sim_tapered = Vec::with_capacity(m);
+                for (i, &(fx, fy)) in dark_pts.iter().enumerate() {
+                    let t = i as f32 / (m - 1) as f32;
+                    let bell = (t * PI).sin().max(0.0).powf(0.65);
+                    let w_pt = (width_rm * (0.16 + 0.84 * bell)).max(0.8);
+                    let p_pt = (0.24 + 0.52 * bell).clamp(0.20, 0.80);
+                    let eff_r = (w_pt * (0.25 + 0.95 * p_pt.powf(1.1)) * 0.5 * px_per_rm).max(0.45);
+                    let eff_a = (0.14 + 0.86 * p_pt.powf(0.65)).clamp(0.18, 0.85);
+                    native_tapered.push((framing.work_to_native(fx, fy, w, h, canvas), w_pt, p_pt));
+                    sim_tapered.push((fx, fy, eff_r, eff_a));
+                }
+                let _ = next_salt(stroke_salt);
+                strokes.push(build_tapered_stroke(
+                    options.profile,
+                    options.shading_tool,
+                    ink_color,
+                    &native_tapered,
+                    thickness_scale,
+                    11.0,
+                ));
+                sim.paint_tapered_polyline(&sim_tapered, sim_rgb, false);
+            }
+        }
+    }
+
     let _ = fields;
     Ok(strokes)
 }
@@ -3666,6 +3873,26 @@ fn generate_linework(
         lo
     };
 
+    let color_matched_painterly = options.preset == TracePreset::Painterly
+        && options.linework_color.is_none()
+        && options.profile.supports_color();
+    let cal_rgb: Vec<[f32; 3]> = if color_matched_painterly {
+        img.rgb
+            .iter()
+            .map(|&c| calibrate_opaque_for_eink(c))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let cal_lum: Vec<f32> = if color_matched_painterly {
+        cal_rgb
+            .iter()
+            .map(|c| (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255.0)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let mut strokes = Vec::new();
     let contour_cap = if options.preset == TracePreset::Painterly {
         (stroke_budget * 2) / 5
@@ -3680,7 +3907,7 @@ fn generate_linework(
         if filter_dark_silhouettes {
             let dark_hits = raw_contour
                 .iter()
-                .filter(|&&(fx, fy)| min_local_lum(fx, fy) < 0.22)
+                .filter(|&&(fx, fy)| min_local_lum(fx, fy) < 0.18)
                 .count();
             if dark_hits * 3 < raw_contour.len() * 2 {
                 continue;
@@ -3708,9 +3935,46 @@ fn generate_linework(
             continue;
         }
 
-        let sampled = resample_polyline(&simplified, base_brush.spacing)?;
+        let contour_brush = if color_matched_painterly {
+            let mut sum = [0.0_f32; 3];
+            let mut cnt = 0usize;
+            for &(fx, fy) in &raw_contour {
+                let cx = (fx.floor() as isize).clamp(0, (w - 1) as isize);
+                let cy = (fy.floor() as isize).clamp(0, (h - 1) as isize);
+                let mut best_l = 2.0_f32;
+                let mut best_c = [10.0_f32; 3];
+                for dy in -1isize..=1 {
+                    let ny = (cy + dy).clamp(0, (h - 1) as isize) as usize;
+                    let row = ny * w;
+                    for dx in -1isize..=1 {
+                        let nx = (cx + dx).clamp(0, (w - 1) as isize) as usize;
+                        let idx = row + nx;
+                        let l = cal_lum[idx];
+                        if l < best_l {
+                            best_l = l;
+                            best_c = cal_rgb[idx];
+                        }
+                    }
+                }
+                sum[0] += best_c[0];
+                sum[1] += best_c[1];
+                sum[2] += best_c[2];
+                cnt += 1;
+            }
+            let denom = cnt.max(1) as f32;
+            let r = (sum[0] / denom * 0.85).round().clamp(0.0, 255.0) as u8;
+            let g = (sum[1] / denom * 0.85).round().clamp(0.0, 255.0) as u8;
+            let b = (sum[2] / denom * 0.85).round().clamp(0.0, 255.0) as u8;
+            base_brush
+                .clone()
+                .color(InkColor::Rgba(Rgba::new(r, g, b, 254)))
+        } else {
+            base_brush.clone()
+        };
+
+        let sampled = resample_polyline(&simplified, contour_brush.spacing)?;
         let mut stroke =
-            base_brush.synthesize_sampled(options.profile, &sampled, next_salt(stroke_salt))?;
+            contour_brush.synthesize_sampled(options.profile, &sampled, next_salt(stroke_salt))?;
 
         // Modulate per-point pressure and width using local edge strength, curvature, and
         // smooth entry/exit tapering so contours read as hand-inked calligraphic strokes.
@@ -3756,12 +4020,12 @@ fn generate_linework(
         strokes.push(stroke);
     }
 
-    // In Painterly mode, add crisp tapered dark-ink flicks for fine silhouettes
+    // In Painterly mode, add crisp tapered dark-ink flicks for fine deep silhouettes
     // (pine needles, fern fronds, cliff cracks) that still show light gaps on SimCanvas.
     if options.preset == TracePreset::Painterly && strokes.len() < stroke_budget {
         let scale_unit = (framing.bounds.width / 1500.0).clamp(0.45, 1.35);
         let px_per_rm = w as f32 / framing.bounds.width.max(1.0);
-        let accent_width_rm = (3.8 * scale_unit).clamp(2.0, 6.5);
+        let accent_width_rm = (3.4 * scale_unit).clamp(1.8, 6.0);
         let radius_px = (accent_width_rm * 0.5 * px_per_rm).max(0.75);
         let cell_px = (radius_px * 2.1).max(2.0);
         let cols = ((w as f32) / cell_px).ceil().max(1.0) as usize;
@@ -3775,15 +4039,28 @@ fn generate_linework(
         let mut rng = SeededRng::new(options.seed ^ 0x494E_4B41);
         shuffle_cells(&mut cells, &mut rng);
 
-        let dark_rgb: Vec<[f32; 3]> = img
-            .lum
-            .iter()
-            .map(|&l| {
-                let v = l * 255.0;
-                [v, v, v]
-            })
-            .collect();
-        let structure = StructureField::from_rgb(&dark_rgb, w, h, 2);
+        let fallback_dark_rgb: Vec<[f32; 3]> = if color_matched_painterly {
+            Vec::new()
+        } else {
+            img.lum
+                .iter()
+                .map(|&l| {
+                    let v = l * 255.0;
+                    [v, v, v]
+                })
+                .collect()
+        };
+        let flick_target_rgb: &[[f32; 3]] = if color_matched_painterly {
+            &cal_rgb
+        } else {
+            &fallback_dark_rgb
+        };
+        let flick_target_lum: &[f32] = if color_matched_painterly {
+            &cal_lum
+        } else {
+            &img.lum
+        };
+        let structure = StructureField::from_rgb(flick_target_rgb, w, h, 2);
         let thickness_scale = options.linework_tool.default_thickness_scale();
 
         for (cx, cy) in cells {
@@ -3803,8 +4080,8 @@ fn generate_linework(
                 let row = py * w;
                 for px in x0..x1 {
                     let idx = row + px;
-                    let tgt_l = img.lum[idx];
-                    if tgt_l >= 0.20 {
+                    let tgt_l = flick_target_lum[idx];
+                    if tgt_l >= 0.16 {
                         continue;
                     }
                     let deficit = sim.pixel_lum(px, py) - tgt_l;
@@ -3814,21 +4091,34 @@ fn generate_linework(
                     }
                 }
             }
-            if best_deficit < 0.08 {
+            if best_deficit < 0.09 {
                 continue;
             }
+            let seed_idx = best_xy.1 * w + best_xy.0;
+            let tgt_c = flick_target_rgb[seed_idx];
+            let (flick_color, sim_rgb) = if color_matched_painterly {
+                let r = tgt_c[0].round().clamp(0.0, 255.0) as u8;
+                let g = tgt_c[1].round().clamp(0.0, 255.0) as u8;
+                let b = tgt_c[2].round().clamp(0.0, 255.0) as u8;
+                (
+                    InkColor::Rgba(Rgba::new(r, g, b, 254)),
+                    [f32::from(r), f32::from(g), f32::from(b)],
+                )
+            } else {
+                (color, [10.0, 10.0, 10.0])
+            };
             let work_pts = trace_structure_stroke(
                 best_xy.0 as f32 + 0.5,
                 best_xy.1 as f32 + 0.5,
-                [10.0, 10.0, 10.0],
-                &dark_rgb,
+                sim_rgb,
+                flick_target_rgb,
                 img,
                 sim,
                 &structure,
                 radius_px,
-                40.0,
+                if color_matched_painterly { 22.0 } else { 40.0 },
                 9,
-                false,
+                color_matched_painterly,
                 &mut rng,
             );
             let m = work_pts.len();
@@ -3846,16 +4136,21 @@ fn generate_linework(
                 native_tapered.push((framing.work_to_native(fx, fy, w, h, canvas), w_pt, p_pt));
                 sim_tapered.push((fx, fy, eff_r, 0.90));
             }
+            if color_matched_painterly
+                && !opaque_stroke_improves_canvas(&sim_tapered, sim_rgb, flick_target_rgb, sim)
+            {
+                continue;
+            }
             let _ = next_salt(stroke_salt);
             strokes.push(build_tapered_stroke(
                 options.profile,
                 options.linework_tool,
-                color,
+                flick_color,
                 &native_tapered,
                 thickness_scale,
                 12.0,
             ));
-            sim.paint_tapered_polyline(&sim_tapered, [10.0, 10.0, 10.0], false);
+            sim.paint_tapered_polyline(&sim_tapered, sim_rgb, false);
         }
     }
 

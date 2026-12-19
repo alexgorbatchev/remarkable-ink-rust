@@ -1,8 +1,8 @@
 `remarkable-ink` is a pure-Rust native ink synthesis library that generates editable reMarkable v6 `.rm` artwork from procedural brush physics, declarative JSON scenes, hardware calibration swatches, and optional raster image decomposition.
 
-| Painterly raster trace (offline PNG) | Same `.rm` on reMarkable Paper Pro | Declarative `InkScene` JSON | Paper Pro calibration swatch |
+| Painterly portrait (offline PNG) | Painterly landscape on Paper Pro | Declarative `InkScene` JSON | Paper Pro calibration swatch |
 | :---: | :---: | :---: | :---: |
-| ![Painterly landscape synthesized with opaque tapered brushwork](docs/assets/painterly-render.png) | ![Native .rm painterly landscape opened on reMarkable Paper Pro](docs/assets/painterly-paper-pro.jpg) | ![Declarative JSON InkScene with radial symmetry and procedural fills](docs/assets/declarative-scene.png) | ![Hardware calibration swatch showing all 10 tools and device palettes](docs/assets/calibration-swatch-grid.png) |
+| ![Mona Lisa traced to 8,757 native .rm painterly strokes](docs/assets/mona-lisa.png) | ![Native .rm painterly landscape opened on reMarkable Paper Pro](docs/assets/painterly-paper-pro.jpg) | ![Celestial astrolabe and compass rose compiled from declarative InkScene JSON](docs/assets/celestial-astrolabe.png) | ![Hardware calibration swatch showing all 10 tools and device palettes](docs/assets/calibration-swatch-grid.png) |
 
 # What It Does
 
@@ -25,7 +25,7 @@
 - All synthesis, compilation, layer patching, and raster tracing run synchronously and deterministically in memory with `unsafe_code = "forbid"` and zero network, PDF, or async-runtime dependencies. Identical inputs and seeds emit byte-identical `.rm` files.
 - Native `.rm` coordinates place `x = 0` at the horizontal center of the page (`[-width / 2, width / 2]`) and `y = 0` at the top edge (`[0, height]`). Declarative scenes also accept `"coordinate_space": "top-left"`.
 - On color profiles (`PaperPro`, `PaperProMove`), `InkColor::Rgba` on opaque brushes (`paintbrush`, `marker`, `calligraphy`, `pencil`, `mechanical-pencil`, `ballpoint`, `fineliner`) emits `PenColor::Highlight` (`9`) plus `[0x84, 0x01, B, G, R, A]` with alpha clamped to `1..=254`, which renders as opaque `SourceOver` full color on stock Paper Pro hardware. `InkColor::Named` emits native `PenColor` IDs with no extension bytes. `Remarkable2` always maps to native grayscale IDs with empty extension bytes.
-- `TracePreset::Painterly` layers five coarse-to-fine opaque tapered `Paintbrush` passes guided by a smoothed structure tensor and boundary-clearance pinching, followed by dark-silhouette `Calligraphy` contours and Gallery 3 anti-lavender teal / highlight-pop calibration.
+- `TracePreset::Painterly` layers six coarse-to-fine opaque tapered `Paintbrush` passes guided by a smoothed structure tensor, boundary-clearance pinching, and spatially stratified fine-detail prioritization, followed by color-matched shadow reinforcement, dark-silhouette `Calligraphy` contours, and Gallery 3 anti-lavender teal / highlight-pop calibration. Budget simplification preserves width and pressure bellies on tapered strokes while collapsing uniform lines.
 - Default builds exclude image-decoding dependencies; enable `features = ["raster"]` to include PNG, JPEG, and WebP tracing. Invalid configurations or malformed inputs return typed `Error` variants without panicking.
 
 # Installation

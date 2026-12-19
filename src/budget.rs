@@ -188,8 +188,9 @@ pub fn estimate_scene_bytes(layers: &[InkLayer]) -> usize {
     SCENE_HEADER_OVERHEAD_BYTES + layers.iter().map(estimate_layer_bytes).sum::<usize>()
 }
 
-/// Simplifies a synthesized stroke's point sequence while preserving exact endpoint positions
-/// and native `rmscene::Point` telemetry (speed, width, direction, pressure) on every kept vertex.
+/// Simplifies a synthesized stroke's point sequence while preserving exact endpoint positions,
+/// dynamic brush width/pressure envelopes (such as tapered bellies and calligraphic swells), and
+/// native `rmscene::Point` telemetry (speed, width, direction, pressure) on every kept vertex.
 pub fn simplify_synthesized_stroke(
     stroke: &SynthesizedStroke,
     tolerance: f32,
@@ -209,6 +210,7 @@ pub fn simplify_synthesized_stroke(
         .map(|p| Vec2::new(p.x, p.y))
         .collect();
     let kept = simplify_indices_adaptive(&coords, tolerance, curvature_weight)?;
+    let kept = preserve_stroke_dynamics(&stroke.line.points, &kept, tolerance);
     if kept.len() >= n {
         return Ok(stroke.clone());
     }
@@ -219,6 +221,78 @@ pub fn simplify_synthesized_stroke(
     let mut out = stroke.clone();
     out.line.points = kept.into_iter().map(|i| stroke.line.points[i]).collect();
     Ok(out)
+}
+
+/// Re-inserts interior points whose brush width or pressure deviates materially from linear
+/// interpolation between adjacent kept vertices, so simplifying straight tapered brushstrokes
+/// never collapses a wide belly down to its thin feathered endpoints.
+fn preserve_stroke_dynamics(
+    points: &[rmscene::Point],
+    initial_kept: &[usize],
+    tolerance: f32,
+) -> Vec<usize> {
+    let n = points.len();
+    if n <= 2 || initial_kept.len() < 2 {
+        return initial_kept.to_vec();
+    }
+
+    let mut keep_mask = vec![false; n];
+    for &idx in initial_kept {
+        if idx < n {
+            keep_mask[idx] = true;
+        }
+    }
+    keep_mask[0] = true;
+    keep_mask[n - 1] = true;
+
+    let width_tol = (tolerance * 0.65).max(0.5);
+    let pressure_tol = 0.14_f32;
+
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for pair in initial_kept.windows(2) {
+        if pair[1] > pair[0] + 1 {
+            stack.push((pair[0], pair[1]));
+        }
+    }
+
+    while let Some((a, b)) = stack.pop() {
+        if b <= a + 1 {
+            continue;
+        }
+        let span = (b - a) as f32;
+        let wa = f32::from(points[a].width) * 0.25;
+        let wb = f32::from(points[b].width) * 0.25;
+        let pa = f32::from(points[a].pressure) / 255.0;
+        let pb = f32::from(points[b].pressure) / 255.0;
+
+        let mut best_idx = None;
+        let mut best_ratio = 1.0_f32;
+        for (idx, pt) in points.iter().enumerate().take(b).skip(a + 1) {
+            let t = (idx - a) as f32 / span;
+            let w_err = (f32::from(pt.width) * 0.25 - (wa + t * (wb - wa))).abs();
+            let p_err = (f32::from(pt.pressure) / 255.0 - (pa + t * (pb - pa))).abs();
+            let ratio = (w_err / width_tol).max(p_err / pressure_tol);
+            if ratio > best_ratio {
+                best_ratio = ratio;
+                best_idx = Some(idx);
+            }
+        }
+        if let Some(mid) = best_idx {
+            keep_mask[mid] = true;
+            if mid > a + 1 {
+                stack.push((a, mid));
+            }
+            if b > mid + 1 {
+                stack.push((mid, b));
+            }
+        }
+    }
+
+    keep_mask
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, keep)| keep.then_some(i))
+        .collect()
 }
 
 /// Uniformly decimates a stroke down to at most `target_points`, always preserving first and last points.
@@ -682,5 +756,64 @@ mod tests {
                 .validate()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn simplify_preserves_tapered_belly_and_collapses_uniform_line() {
+        let make_pt = |x: f32, width: u16, pressure: u8| rmscene::Point {
+            x,
+            y: 100.0,
+            speed: 40,
+            width,
+            direction: 0,
+            pressure,
+        };
+        let mut tapered = BrushConfig::preset(BrushTool::Paintbrush)
+            .synthesize_polyline(
+                CanvasProfile::PaperPro,
+                &[Vec2::new(0.0, 100.0), Vec2::new(40.0, 100.0)],
+                1,
+            )
+            .unwrap();
+        tapered.line.points = vec![
+            make_pt(0.0, 4, 50),
+            make_pt(10.0, 24, 180),
+            make_pt(20.0, 40, 245),
+            make_pt(30.0, 24, 180),
+            make_pt(40.0, 4, 50),
+        ];
+
+        let simplified_tapered = simplify_synthesized_stroke(&tapered, 1.0, 0.5, 2).unwrap();
+        assert!(
+            simplified_tapered.line.points.len() >= 3,
+            "straight tapered brushstroke must retain its wide belly point"
+        );
+        let peak_width = simplified_tapered
+            .line
+            .points
+            .iter()
+            .map(|p| p.width)
+            .max()
+            .unwrap();
+        let peak_pressure = simplified_tapered
+            .line
+            .points
+            .iter()
+            .map(|p| p.pressure)
+            .max()
+            .unwrap();
+        assert_eq!(peak_width, 40);
+        assert_eq!(peak_pressure, 245);
+
+        let mut uniform = tapered.clone();
+        uniform.line.points = vec![
+            make_pt(0.0, 16, 200),
+            make_pt(10.0, 16, 200),
+            make_pt(20.0, 16, 200),
+            make_pt(30.0, 16, 200),
+            make_pt(40.0, 16, 200),
+        ];
+        let simplified_uniform = simplify_synthesized_stroke(&uniform, 1.0, 0.5, 2).unwrap();
+        assert_eq!(simplified_uniform.line.points.len(), 2);
     }
 }
