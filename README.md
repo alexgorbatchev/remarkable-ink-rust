@@ -4,7 +4,7 @@ Pure-Rust reMarkable native ink synthesis library built on `rmscene`.
 
 ## Features
 
-- Hardware canvas profiles (`Remarkable2`, `PaperPro`, `PaperProMove`) with native coordinate bounds and device-aware color palettes (grayscale mapping on reMarkable 2, color pens and BGRA shader/highlighter extensions on Paper Pro hardware).
+- Hardware canvas profiles (`Remarkable2`, `PaperPro`, `PaperProMove`) with native coordinate bounds and device-aware color palettes (grayscale mapping on reMarkable 2, native color pens plus full 24-bit BGRA encoding on opaque and translucent brushes on Paper Pro hardware).
 - Procedural brush engine covering all ten native reMarkable tools with configurable base width, pressure/speed/tilt curves, taper envelopes, arc-length Bezier/polyline resampling, and deterministic seeded organic jitter.
 - Compact declarative JSON/Rust scene compiler (`InkScene`) with named brush tables, ordered transformed layers, vector primitives (`polyline`, quadratic/cubic Bezier, Catmull-Rom `smooth-spline`, `arc`, `circle`, `ellipse`, `rect`, `polygon`), and nested symmetry/grid repeat groups.
 - Procedural fill and shading generators for closed shapes (`parallel-hatch`, `cross-hatch`, `contour-hatch`, deterministic seeded `stipple`, and multi-pass `shader-wash` with gradient density ramps).
