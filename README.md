@@ -1,6 +1,6 @@
 `remarkable-ink` is a pure-Rust native ink synthesis library that generates editable reMarkable v6 `.rm` artwork from procedural brush physics, declarative JSON scenes, hardware calibration swatches, and optional raster image decomposition.
 
-| Painterly portrait (offline PNG) | Painterly landscape on Paper Pro | Declarative `InkScene` JSON | Paper Pro calibration swatch |
+| Painterly portrait ([source](examples/mona-lisa.jpg)) | Painterly landscape on Paper Pro | Declarative `InkScene` ([JSON](examples/celestial-astrolabe.json) · [generator](examples/celestial-astrolabe.ts)) | Paper Pro calibration swatch |
 | :---: | :---: | :---: | :---: |
 | ![Mona Lisa traced to 8,757 native .rm painterly strokes](docs/assets/mona-lisa.png) | ![Native .rm painterly landscape opened on reMarkable Paper Pro](docs/assets/painterly-paper-pro.jpg) | ![Celestial astrolabe and compass rose compiled from declarative InkScene JSON](docs/assets/celestial-astrolabe.png) | ![Hardware calibration swatch showing all 10 tools and device palettes](docs/assets/calibration-swatch-grid.png) |
 
